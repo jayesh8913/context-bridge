@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Context Bridge</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <svg class="brand-mark" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2.5" y="3.5" width="8.5" height="17" rx="1.5" stroke="currentColor" stroke-width="1.8" />
+            <rect x="13" y="3.5" width="8.5" height="17" rx="1.5" stroke="currentColor" stroke-width="1.8" />
+            <path d="M8.5 12H15.5M13.5 9.5L16 12L13.5 14.5" stroke="#B54A28" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <div>
+            <h1>Context Bridge</h1>
+            <p class="subtitle">Offline state compiler</p>
+          </div>
+        </div>
+        <span id="tab-badge" class="status-pill" data-tone="neutral">Checking tab</span>
+      </header>
+
+      <main class="stack">
+        <!-- 1. SOURCE -->
+        <section class="card">
+          <div class="card-head">
+            <span class="step-tag">01 / SOURCE</span>
+            <span id="source-method-tag" class="mono-meta hidden"></span>
+          </div>
+
+          <div class="source-actions">
+            <button id="btn-pull-chatgpt" class="btn btn-primary" type="button">
+              Pull active ChatGPT tab
+            </button>
+            <label class="btn btn-secondary file-trigger" for="file-import">
+              Import .json / .zip
+              <input id="file-import" type="file" accept=".json,.zip,application/json,application/zip" hidden />
+            </label>
+          </div>
+
+          <div id="dropzone" class="dropzone" tabindex="0">
+            Drop ChatGPT <code>conversations.json</code> or export <code>.zip</code> here
+          </div>
+
+          <div id="export-picker" class="export-picker hidden">
+            <label for="export-select" class="field-label">Select thread from export</label>
+            <select id="export-select" class="select-input"></select>
+          </div>
+
+          <div id="thread-summary" class="thread-summary hidden">
+            <div class="thread-title" id="thread-title"></div>
+            <div class="thread-meta mono-meta" id="thread-meta"></div>
+          </div>
+
+          <div id="source-feedback" class="feedback hidden" role="status"></div>
+        </section>
+
+        <!-- 2. COMPACTION & PRIVACY -->
+        <section id="pipeline-section" class="card hidden">
+          <div class="card-head">
+            <span class="step-tag">02 / COMPACT &amp; REDACT</span>
+            <span id="savings-pill" class="mono-meta accent-text"></span>
+          </div>
+
+          <div class="ledger-grid">
+            <div class="ledger-cell">
+              <span class="ledger-label">Raw</span>
+              <strong class="ledger-value mono-meta" id="stat-raw">0</strong>
+            </div>
+            <div class="ledger-arrow" aria-hidden="true">&rarr;</div>
+            <div class="ledger-cell">
+              <span class="ledger-label">Cleaned</span>
+              <strong class="ledger-value mono-meta" id="stat-cleaned">0</strong>
+            </div>
+            <div class="ledger-arrow" aria-hidden="true">&rarr;</div>
+            <div class="ledger-cell">
+              <span class="ledger-label">Packet</span>
+              <strong class="ledger-value mono-meta" id="stat-packet">0</strong>
+            </div>
+          </div>
+
+          <div class="meter-track" aria-hidden="true">
+            <div id="meter-fill" class="meter-fill"></div>
+          </div>
+          <div id="compaction-notes" class="micro-note"></div>
+
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <input type="checkbox" id="opt-latest-code" checked />
+              <span>Keep only latest code &amp; Canvas drafts</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="opt-trim-filler" checked />
+              <span>Trim assistant filler intros &amp; sign-offs</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="opt-custom-inst" checked />
+              <span>Include Custom Instructions (if available)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="opt-pii" checked />
+              <span>Scan PII (emails, phones, IPs, cards)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="opt-handshake" checked />
+              <span>Require Gemini handshake check</span>
+            </label>
+          </div>
+
+          <!-- Redaction Review Drawer -->
+          <div class="subpanel">
+            <button id="btn-toggle-redactions" class="subpanel-toggle" type="button">
+              <span id="redaction-summary-label">Redaction scan: 0 items</span>
+              <span class="chevron" aria-hidden="true">&#9662;</span>
+            </button>
+            <div id="redaction-drawer" class="subpanel-body hidden">
+              <p class="drawer-hint">Uncheck any item to restore its original text before exporting.</p>
+              <div id="redaction-list" class="finding-list"></div>
+            </div>
+          </div>
+
+          <!-- Media & Attachment Tray -->
+          <div id="media-subpanel" class="subpanel hidden">
+            <button id="btn-toggle-media" class="subpanel-toggle" type="button">
+              <span id="media-summary-label">Media &amp; files</span>
+              <span class="chevron" aria-hidden="true">&#9662;</span>
+            </button>
+            <div id="media-drawer" class="subpanel-body hidden">
+              <div id="asset-thumbs" class="asset-grid"></div>
+              <ul id="manual-checklist" class="manual-list"></ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. TARGET DELIVERY -->
+        <section id="delivery-section" class="card hidden">
+          <div class="card-head">
+            <span class="step-tag">03 / DELIVER TO GEMINI</span>
+            <span class="mono-meta">Zero-key mode</span>
+          </div>
+
+          <button id="btn-inject-gemini" class="btn btn-primary btn-full" type="button">
+            Send handoff packet to Gemini
+          </button>
+
+          <div class="secondary-row">
+            <button id="btn-copy-md" class="btn btn-secondary" type="button">Copy Markdown</button>
+            <button id="btn-download-zip" class="btn btn-secondary" type="button">Download .zip</button>
+            <button id="btn-toggle-preview" class="btn btn-ghost" type="button">Inspect .md</button>
+          </div>
+
+          <div id="delivery-feedback" class="feedback hidden" role="status"></div>
+
+          <div id="preview-wrap" class="preview-wrap hidden">
+            <div class="preview-bar">
+              <span class="mono-meta" id="preview-filename"></span>
+              <button id="btn-copy-prompt" class="text-link" type="button">Copy priming prompt</button>
+            </div>
+            <pre id="preview-code" class="preview-code"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

@@ -1,0 +1,110 @@
+export type SourcePlatform = "chatgpt" | "export-json";
+export type ExtractionMethod = "api-tree" | "dom-fallback" | "offline-export";
+export type TurnRole = "user" | "assistant" | "tool" | "system";
+
+export type ContentBlock =
+  | {
+      kind: "text";
+      text: string;
+    }
+  | {
+      kind: "code";
+      language: string;
+      code: string;
+      filename?: string;
+      artifactKey?: string;
+    }
+  | {
+      kind: "canvas";
+      title: string;
+      language?: string;
+      content: string;
+      canvasId: string;
+      version?: number;
+    }
+  | {
+      kind: "image";
+      origin: "user-upload" | "ai-generated";
+      assetPointer?: string;
+      blobId?: string;
+      filename?: string;
+      mimeType?: string;
+      width?: number;
+      height?: number;
+      prompt?: string;
+      alt?: string;
+    }
+  | {
+      kind: "audio";
+      transcript?: string;
+      durationSeconds?: number;
+      filename?: string;
+    }
+  | {
+      kind: "video";
+      filename?: string;
+      durationSeconds?: number;
+      keyframeNotes?: string[];
+    }
+  | {
+      kind: "file";
+      filename: string;
+      mimeType?: string;
+      sizeBytes?: number;
+      schemaPreview?: string;
+      referencedSummary?: string;
+    }
+  | {
+      kind: "tool_summary";
+      toolName: string;
+      summary: string;
+    };
+
+export interface TurnNode {
+  id: string;
+  role: TurnRole;
+  createdAt?: number;
+  blocks: ContentBlock[];
+  /** True when the turn only contained tool plumbing or empty thinking traces. */
+  isNoise?: boolean;
+}
+
+export interface BranchStats {
+  totalNodes: number;
+  activeNodes: number;
+  prunedBranches: number;
+}
+
+export interface HiddenSystemContext {
+  customInstructions?: {
+    aboutUser?: string;
+    responseStyle?: string;
+  };
+  memoryEntries?: string[];
+}
+
+export interface ConversationIR {
+  schemaVersion: 1;
+  id: string;
+  title: string;
+  sourcePlatform: SourcePlatform;
+  extractionMethod: ExtractionMethod;
+  extractedAt: number;
+  sourceUrl?: string;
+  modelSlug?: string;
+  branchStats: BranchStats;
+  hiddenContext?: HiddenSystemContext;
+  turns: TurnNode[];
+}
+
+export interface CapturedAsset {
+  blobId: string;
+  conversationId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  origin: "user-upload" | "ai-generated";
+  assetPointer?: string;
+  prompt?: string;
+  blob: Blob;
+}

@@ -10,44 +10,75 @@
     <div class="shell">
       <header class="topbar">
         <div class="brand">
-          <svg class="brand-mark" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <rect x="2.5" y="3.5" width="8.5" height="17" rx="1.5" stroke="currentColor" stroke-width="1.8" />
-            <rect x="13" y="3.5" width="8.5" height="17" rx="1.5" stroke="currentColor" stroke-width="1.8" />
+          <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="3.5" width="8" height="17" rx="1.5" stroke="currentColor" stroke-width="1.75" />
+            <rect x="14" y="3.5" width="8" height="17" rx="1.5" stroke="currentColor" stroke-width="1.75" />
             <path d="M8.5 12H15.5M13.5 9.5L16 12L13.5 14.5" stroke="#B54A28" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
           <div>
             <h1>Context Bridge</h1>
-            <p class="subtitle">Offline state compiler</p>
+            <p class="subtitle">Universal chat state compiler</p>
           </div>
         </div>
         <span id="tab-badge" class="status-pill" data-tone="neutral">Checking tab</span>
       </header>
 
       <main class="stack">
-        <!-- 1. SOURCE -->
+        <!-- 01 / SOURCE -->
         <section class="card">
           <div class="card-head">
-            <span class="step-tag">01 / SOURCE</span>
+            <span class="step-tag">01 / CAPTURE</span>
             <span id="source-method-tag" class="mono-meta hidden"></span>
           </div>
 
-          <div class="source-actions">
-            <button id="btn-pull-chatgpt" class="btn btn-primary" type="button">
-              Pull active ChatGPT tab
+          <div class="mode-tabs" role="tablist" aria-label="Capture source">
+            <button class="mode-tab is-active" data-mode="tab" type="button" role="tab" aria-selected="true">
+              Active tab
             </button>
-            <label class="btn btn-secondary file-trigger" for="file-import">
-              Import .json / .zip
+            <button class="mode-tab" data-mode="file" type="button" role="tab" aria-selected="false">
+              Import file
+            </button>
+            <button class="mode-tab" data-mode="paste" type="button" role="tab" aria-selected="false">
+              Paste text
+            </button>
+          </div>
+
+          <!-- Tab Mode -->
+          <div id="pane-tab" class="mode-pane">
+            <button id="btn-pull-source" class="btn btn-primary btn-full" type="button">
+              Pull from active tab
+            </button>
+            <p class="pane-hint">
+              Works on ChatGPT, Claude, Gemini, Perplexity, DeepSeek, Grok, or any open web chat.
+            </p>
+          </div>
+
+          <!-- File Mode -->
+          <div id="pane-file" class="mode-pane hidden">
+            <label class="dropzone" id="dropzone" for="file-import" tabindex="0">
+              <strong>Drop</strong> <code>conversations.json</code> or export <code>.zip</code>
+              <span>or click to browse</span>
               <input id="file-import" type="file" accept=".json,.zip,application/json,application/zip" hidden />
             </label>
+
+            <div id="export-picker" class="export-picker hidden">
+              <label for="export-select" class="field-label">Select thread from archive</label>
+              <select id="export-select" class="select-input"></select>
+            </div>
           </div>
 
-          <div id="dropzone" class="dropzone" tabindex="0">
-            Drop ChatGPT <code>conversations.json</code> or export <code>.zip</code> here
-          </div>
-
-          <div id="export-picker" class="export-picker hidden">
-            <label for="export-select" class="field-label">Select thread from export</label>
-            <select id="export-select" class="select-input"></select>
+          <!-- Paste Mode -->
+          <div id="pane-paste" class="mode-pane hidden">
+            <input id="paste-title" class="text-input" type="text" placeholder="Optional thread title..." />
+            <textarea
+              id="paste-input"
+              class="textarea-input"
+              rows="5"
+              placeholder="Paste any conversation transcript (e.g. User: ... / Assistant: ... or raw notes)..."
+            ></textarea>
+            <button id="btn-parse-paste" class="btn btn-secondary btn-full" type="button">
+              Compile pasted text
+            </button>
           </div>
 
           <div id="thread-summary" class="thread-summary hidden">
@@ -58,10 +89,10 @@
           <div id="source-feedback" class="feedback hidden" role="status"></div>
         </section>
 
-        <!-- 2. COMPACTION & PRIVACY -->
+        <!-- 02 / COMPACT & SAFETY -->
         <section id="pipeline-section" class="card hidden">
           <div class="card-head">
-            <span class="step-tag">02 / COMPACT &amp; REDACT</span>
+            <span class="step-tag">02 / COMPACT &amp; SAFETY</span>
             <span id="savings-pill" class="mono-meta accent-text"></span>
           </div>
 
@@ -77,7 +108,7 @@
             </div>
             <div class="ledger-arrow" aria-hidden="true">&rarr;</div>
             <div class="ledger-cell">
-              <span class="ledger-label">Packet</span>
+              <span class="ledger-label">Handoff</span>
               <strong class="ledger-value mono-meta" id="stat-packet">0</strong>
             </div>
           </div>
@@ -87,26 +118,26 @@
           </div>
           <div id="compaction-notes" class="micro-note"></div>
 
-          <div class="toggle-list">
-            <label class="toggle-row">
+          <div class="quick-toggles">
+            <label class="chip-toggle">
               <input type="checkbox" id="opt-latest-code" checked />
-              <span>Keep only latest code &amp; Canvas drafts</span>
+              <span>Latest code only</span>
             </label>
-            <label class="toggle-row">
+            <label class="chip-toggle">
               <input type="checkbox" id="opt-trim-filler" checked />
-              <span>Trim assistant filler intros &amp; sign-offs</span>
+              <span>Trim filler</span>
             </label>
-            <label class="toggle-row">
-              <input type="checkbox" id="opt-custom-inst" checked />
-              <span>Include Custom Instructions (if available)</span>
-            </label>
-            <label class="toggle-row">
+            <label class="chip-toggle">
               <input type="checkbox" id="opt-pii" checked />
-              <span>Scan PII (emails, phones, IPs, cards)</span>
+              <span>Mask PII</span>
             </label>
-            <label class="toggle-row">
+            <label class="chip-toggle">
               <input type="checkbox" id="opt-handshake" checked />
-              <span>Require Gemini handshake check</span>
+              <span>Handshake check</span>
+            </label>
+            <label class="chip-toggle">
+              <input type="checkbox" id="opt-custom-inst" checked />
+              <span>Custom rules</span>
             </label>
           </div>
 
@@ -117,7 +148,7 @@
               <span class="chevron" aria-hidden="true">&#9662;</span>
             </button>
             <div id="redaction-drawer" class="subpanel-body hidden">
-              <p class="drawer-hint">Uncheck any item to restore its original text before exporting.</p>
+              <p class="drawer-hint">Uncheck any item to keep its original value in the handoff.</p>
               <div id="redaction-list" class="finding-list"></div>
             </div>
           </div>
@@ -135,21 +166,34 @@
           </div>
         </section>
 
-        <!-- 3. TARGET DELIVERY -->
+        <!-- 03 / DELIVER -->
         <section id="delivery-section" class="card hidden">
           <div class="card-head">
-            <span class="step-tag">03 / DELIVER TO GEMINI</span>
-            <span class="mono-meta">Zero-key mode</span>
+            <span class="step-tag">03 / DELIVER</span>
+            <span class="mono-meta">Offline / Zero-key</span>
           </div>
 
-          <button id="btn-inject-gemini" class="btn btn-primary btn-full" type="button">
-            Send handoff packet to Gemini
+          <div class="target-row">
+            <label for="target-select" class="field-label">Destination LLM</label>
+            <select id="target-select" class="select-input">
+              <option value="active-tab">Active browser tab (any chat)</option>
+              <option value="gemini">Gemini (gemini.google.com)</option>
+              <option value="claude">Claude (claude.ai)</option>
+              <option value="chatgpt">ChatGPT (chatgpt.com)</option>
+              <option value="perplexity">Perplexity (perplexity.ai)</option>
+              <option value="deepseek">DeepSeek (chat.deepseek.com)</option>
+              <option value="grok">Grok (grok.com)</option>
+            </select>
+          </div>
+
+          <button id="btn-inject-target" class="btn btn-primary btn-full" type="button">
+            Send handoff packet
           </button>
 
           <div class="secondary-row">
-            <button id="btn-copy-md" class="btn btn-secondary" type="button">Copy Markdown</button>
+            <button id="btn-copy-md" class="btn btn-secondary" type="button">Copy .md</button>
             <button id="btn-download-zip" class="btn btn-secondary" type="button">Download .zip</button>
-            <button id="btn-toggle-preview" class="btn btn-ghost" type="button">Inspect .md</button>
+            <button id="btn-toggle-preview" class="btn btn-ghost" type="button">Inspect</button>
           </div>
 
           <div id="delivery-feedback" class="feedback hidden" role="status"></div>
@@ -157,7 +201,7 @@
           <div id="preview-wrap" class="preview-wrap hidden">
             <div class="preview-bar">
               <span class="mono-meta" id="preview-filename"></span>
-              <button id="btn-copy-prompt" class="text-link" type="button">Copy priming prompt</button>
+              <button id="btn-copy-prompt" class="text-link" type="button">Copy with priming prompt</button>
             </div>
             <pre id="preview-code" class="preview-code"></pre>
           </div>

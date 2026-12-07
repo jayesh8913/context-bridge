@@ -143,12 +143,12 @@ async function buildAll() {
     writeFileSync(join(DIST, "icons", `icon-${size}.png`), generateIconPng(size));
   }
 
-  // Bundle entry points cleanly with Bun
+  // Bundle entry points cleanly with Bun (on-demand content scripts = 0ms idle load overhead)
   const targets: Array<{ entry: string; outName: string; format: "esm" | "iife" }> = [
     { entry: "src/background.ts", outName: "background.js", format: "esm" },
     { entry: "src/sidepanel/main.ts", outName: "sidepanel.js", format: "esm" },
     { entry: "src/content/chatgpt.ts", outName: "content-chatgpt.js", format: "iife" },
-    { entry: "src/content/gemini.ts", outName: "content-gemini.js", format: "iife" },
+    { entry: "src/content/universal.ts", outName: "content-universal.js", format: "iife" },
   ];
 
   for (const t of targets) {

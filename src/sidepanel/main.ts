@@ -1,20 +1,21 @@
 import {
-  hydrateFromDomFallback,
   hydrateFromMappingJson,
   parseChatGptExportJson,
   type ExportConversationSummary,
   type RawChatGptConversation,
 } from "../adapters/source/chatgpt";
+import { hydrateUniversalTurns, parsePastedConversationText } from "../adapters/source/universal";
 import { runStageACompaction, type StageAResult } from "../core/compactor/stage_a";
 import { buildZeroKeyHandoffPacket, type CompiledHandoffPacket } from "../core/compactor/stage_b";
-import type { CapturedAsset, ConversationIR } from "../core/ir";
+import type { CapturedAsset, ConversationIR, TargetPlatform } from "../core/ir";
 import { redactConversationIR, type RedactionFinding } from "../core/redactor";
 import { formatTokenCount } from "../core/tokens";
 import { createZipBlob, readZipFileEntry } from "../core/zip";
 import type {
   ActiveTabStatus,
   ExtractChatGptResponse,
-  InjectGeminiResponse,
+  ExtractUniversalResponse,
+  InjectHandoffResponse,
   RuntimeMessage,
   SerializedAssetPayload,
 } from "../shared/messages";
@@ -29,11 +30,20 @@ import {
 
 // DOM references
 const tabBadge = document.getElementById("tab-badge") as HTMLElement;
-const btnPull = document.getElementById("btn-pull-chatgpt") as HTMLButtonElement;
+const modeTabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".mode-tab"));
+const paneTab = document.getElementById("pane-tab") as HTMLElement;
+const paneFile = document.getElementById("pane-file") as HTMLElement;
+const panePaste = document.getElementById("pane-paste") as HTMLElement;
+
+const btnPullSource = document.getElementById("btn-pull-source") as HTMLButtonElement;
 const fileImportInput = document.getElementById("file-import") as HTMLInputElement;
 const dropzone = document.getElementById("dropzone") as HTMLElement;
 const exportPicker = document.getElementById("export-picker") as HTMLElement;
 const exportSelect = document.getElementById("export-select") as HTMLSelectElement;
+const pasteTitle = document.getElementById("paste-title") as HTMLInputElement;
+const pasteInput = document.getElementById("paste-input") as HTMLTextAreaElement;
+const btnParsePaste = document.getElementById("btn-parse-paste") as HTMLButtonElement;
+
 const sourceMethodTag = document.getElementById("source-method-tag") as HTMLElement;
 const threadSummary = document.getElementById("thread-summary") as HTMLElement;
 const threadTitle = document.getElementById("thread-title") as HTMLElement;
@@ -67,7 +77,8 @@ const assetThumbs = document.getElementById("asset-thumbs") as HTMLElement;
 const manualChecklist = document.getElementById("manual-checklist") as HTMLElement;
 
 const deliverySection = document.getElementById("delivery-section") as HTMLElement;
-const btnInjectGemini = document.getElementById("btn-inject-gemini") as HTMLButtonElement;
+const targetSelect = document.getElementById("target-select") as HTMLSelectElement;
+const btnInjectTarget = document.getElementById("btn-inject-target") as HTMLButtonElement;
 const btnCopyMd = document.getElementById("btn-copy-md") as HTMLButtonElement;
 const btnDownloadZip = document.getElementById("btn-download-zip") as HTMLButtonElement;
 const btnTogglePreview = document.getElementById("btn-toggle-preview") as HTMLButtonElement;
@@ -89,6 +100,16 @@ let currentPacket: CompiledHandoffPacket | null = null;
 let currentFindings: RedactionFinding[] = [];
 let thumbUrls: string[] = [];
 
+const PLATFORM_LABELS: Record<string, string> = {
+  chatgpt: "ChatGPT",
+  claude: "Claude",
+  gemini: "Gemini",
+  perplexity: "Perplexity",
+  deepseek: "DeepSeek",
+  grok: "Grok",
+  "active-tab": "active tab",
+};
+
 function showFeedback(el: HTMLElement, message: string, kind: "info" | "success" | "warn" | "error") {
   el.textContent = message;
   el.setAttribute("data-kind", kind);
@@ -100,17 +121,35 @@ function clearFeedback(el: HTMLElement) {
   el.textContent = "";
 }
 
-function updateTabStatusBadge(status: ActiveTabStatus) {
-  if (status.platform === "chatgpt") {
-    tabBadge.textContent = status.conversationId ? "ChatGPT thread" : "ChatGPT home";
-    tabBadge.setAttribute("data-tone", "chatgpt");
-  } else if (status.platform === "gemini") {
-    tabBadge.textContent = "Gemini tab";
-    tabBadge.setAttribute("data-tone", "gemini");
-  } else {
-    tabBadge.textContent = "Offline / Ready";
-    tabBadge.setAttribute("data-tone", "neutral");
+function switchCaptureMode(mode: "tab" | "file" | "paste") {
+  for (const btn of modeTabs) {
+    const active = btn.dataset.mode === mode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
   }
+  paneTab.classList.toggle("hidden", mode !== "tab");
+  paneFile.classList.toggle("hidden", mode !== "file");
+  panePaste.classList.toggle("hidden", mode !== "paste");
+}
+
+function updateTabStatusBadge(status: ActiveTabStatus) {
+  if (status.platform !== "other") {
+    const label = PLATFORM_LABELS[status.platform] || status.platform;
+    tabBadge.textContent = status.conversationId ? `${label} thread` : `${label} tab`;
+    tabBadge.setAttribute("data-tone", "active");
+    btnPullSource.textContent = `Pull from ${label}`;
+  } else {
+    tabBadge.textContent = "Offline / Any tab";
+    tabBadge.setAttribute("data-tone", "neutral");
+    btnPullSource.textContent = "Pull from active tab";
+  }
+}
+
+function updateTargetButtonLabel() {
+  const target = targetSelect.value as TargetPlatform;
+  const label = PLATFORM_LABELS[target] || target;
+  btnInjectTarget.textContent =
+    target === "active-tab" ? "Send handoff to active tab" : `Send handoff to ${label}`;
 }
 
 function base64ToBlob(base64: string, mimeType: string): Blob {
@@ -166,6 +205,7 @@ function syncSettingsFromControls() {
     includeCustomInstructions: optCustomInst.checked,
     includePii: optPii.checked,
     requireHandshake: optHandshake.checked,
+    preferredTarget: targetSelect.value as TargetPlatform,
   };
   void saveSettings(settings);
 }
@@ -176,6 +216,8 @@ function applySettingsToControls(s: BridgeSettings) {
   optCustomInst.checked = s.includeCustomInstructions;
   optPii.checked = s.includePii;
   optHandshake.checked = s.requireHandshake;
+  targetSelect.value = s.preferredTarget || "active-tab";
+  updateTargetButtonLabel();
 }
 
 function recomputeAndRender() {
@@ -185,14 +227,12 @@ function recomputeAndRender() {
     return;
   }
 
-  // Run Redactor first (scanning with ignoredFindingIds)
   const redaction = redactConversationIR(currentIr, {
     includePii: settings.includePii,
     ignoredFindingIds,
   });
   currentFindings = redaction.findings;
 
-  // Run Stage A Deterministic Compaction
   const stageA = runStageACompaction(redaction.ir, {
     keepLatestArtifactsOnly: settings.keepLatestArtifactsOnly,
     compressAssistantFiller: settings.compressAssistantFiller,
@@ -200,20 +240,17 @@ function recomputeAndRender() {
   });
   currentStageA = stageA;
 
-  // Run Stage B Zero-Key Compiler
   const packet = buildZeroKeyHandoffPacket(stageA, {
     requireHandshake: settings.requireHandshake,
   });
   currentPacket = packet;
 
-  // Render Source summary
-  sourceMethodTag.textContent = currentIr.extractionMethod;
+  sourceMethodTag.textContent = `${currentIr.sourcePlatform} · ${currentIr.extractionMethod}`;
   sourceMethodTag.classList.remove("hidden");
   threadSummary.classList.remove("hidden");
   threadTitle.textContent = currentIr.title;
-  threadMeta.textContent = `${currentIr.turns.length} turns · ${currentIr.branchStats.prunedBranches} pruned branch nodes`;
+  threadMeta.textContent = `${stageA.cleanedIr.turns.length} active turns · ${currentIr.branchStats.prunedBranches} pruned branch nodes`;
 
-  // Render Compaction stats
   pipelineSection.classList.remove("hidden");
   deliverySection.classList.remove("hidden");
 
@@ -234,7 +271,7 @@ function recomputeAndRender() {
     noteBits.push(`${stageA.stats.supersededArtifacts} earlier draft(s) collapsed`);
   }
   if (stageA.stats.droppedNoiseTurns > 0) {
-    noteBits.push(`${stageA.stats.droppedNoiseTurns} empty/noise turn(s) dropped`);
+    noteBits.push(`${stageA.stats.droppedNoiseTurns} tool/noise turn(s) dropped`);
   }
   if (stageA.latestArtifacts.length > 0) {
     noteBits.push(`${stageA.latestArtifacts.length} latest artifact(s) pinned`);
@@ -255,7 +292,6 @@ function renderRedactions() {
       ? "Redaction scan: no secrets detected"
       : `Redaction scan: ${activeCount}/${currentFindings.length} masked`;
 
-  // Clear safely without innerHTML
   while (redactionList.firstChild) {
     redactionList.removeChild(redactionList.firstChild);
   }
@@ -279,11 +315,8 @@ function renderRedactions() {
     checkbox.type = "checkbox";
     checkbox.checked = !ignoredFindingIds.has(finding.id);
     checkbox.addEventListener("change", () => {
-      if (checkbox.checked) {
-        ignoredFindingIds.delete(finding.id);
-      } else {
-        ignoredFindingIds.add(finding.id);
-      }
+      if (checkbox.checked) ignoredFindingIds.delete(finding.id);
+      else ignoredFindingIds.add(finding.id);
       recomputeAndRender();
     });
 
@@ -363,7 +396,8 @@ function renderMediaTray(stageA: StageAResult) {
 
   for (const item of manualItems) {
     const li = document.createElement("li");
-    li.textContent = `${item.label} — ${item.detail}`;
+    const countSuffix = item.count > 1 ? ` (x${item.count})` : "";
+    li.textContent = `${item.label}${countSuffix} — ${item.detail}`;
     manualChecklist.appendChild(li);
   }
 }
@@ -398,26 +432,27 @@ function hydrateAssetsFromPayload(
   });
 }
 
-async function handlePullFromChatGpt() {
+async function handlePullActiveSource() {
   clearFeedback(sourceFeedback);
-  btnPull.disabled = true;
-  const origLabel = btnPull.textContent;
-  btnPull.textContent = "Reading thread...";
+  btnPullSource.disabled = true;
+  const origLabel = btnPullSource.textContent;
+  btnPullSource.textContent = "Reading thread...";
 
   try {
-    const res = await chrome.runtime.sendMessage<ExtractChatGptResponse>({
-      type: "EXTRACT_ACTIVE_CHATGPT",
+    const res = await chrome.runtime.sendMessage<ExtractChatGptResponse | ExtractUniversalResponse>({
+      type: "EXTRACT_ACTIVE_SOURCE",
       includeCustomInstructions: settings.includeCustomInstructions,
     } satisfies RuntimeMessage);
 
     if (!res?.ok) {
-      showFeedback(sourceFeedback, res?.error || "Could not extract ChatGPT thread.", "error");
+      showFeedback(sourceFeedback, res?.error || "Could not extract active thread.", "error");
       return;
     }
 
     exportPicker.classList.add("hidden");
 
-    if (res.method === "api-tree" && res.rawConversation) {
+    // ChatGPT API tree shape
+    if ("rawConversation" in res && res.rawConversation) {
       const ir = hydrateFromMappingJson(res.rawConversation as RawChatGptConversation, {
         extractionMethod: "api-tree",
         hiddenContext: res.customInstructions
@@ -428,34 +463,51 @@ async function handlePullFromChatGpt() {
       await setLoadedConversation(ir, assets);
       showFeedback(
         sourceFeedback,
-        `Extracted "${ir.title}" via same-origin tree (${assets.length} image(s) saved).`,
+        `Captured "${ir.title}" via ChatGPT tree (${assets.length} image(s)).`,
         "success"
       );
       return;
     }
 
-    if (res.method === "dom-fallback" && res.fallbackTurns) {
-      const ir = hydrateFromDomFallback({
-        conversationId: res.conversationId || `dom-${Date.now()}`,
-        title: res.title || "Shared ChatGPT Thread",
+    // ChatGPT DOM fallback shape
+    if ("fallbackTurns" in res && res.fallbackTurns) {
+      const ir = hydrateUniversalTurns({
+        conversationId: res.conversationId || `chatgpt-dom-${Date.now()}`,
+        title: res.title || "ChatGPT Thread",
+        sourcePlatform: "chatgpt",
+        extractionMethod: "dom-fallback",
         turns: res.fallbackTurns,
+      });
+      await setLoadedConversation(ir, []);
+      showFeedback(sourceFeedback, `Captured "${ir.title}" via DOM (${ir.turns.length} turns).`, "warn");
+      return;
+    }
+
+    // Universal / Claude / Gemini / Perplexity / DeepSeek / Grok shape
+    if ("turns" in res && res.turns) {
+      const ir = hydrateUniversalTurns({
+        conversationId: res.conversationId || `${res.platform}-${Date.now()}`,
+        title: res.title || `${res.platform} thread`,
+        sourcePlatform: res.platform,
+        extractionMethod: res.method ?? "dom-fallback",
+        turns: res.turns,
       });
       await setLoadedConversation(ir, []);
       showFeedback(
         sourceFeedback,
-        `Extracted "${ir.title}" via DOM fallback (${ir.turns.length} turns).`,
-        "warn"
+        `Captured "${ir.title}" from ${res.platform} (${ir.turns.length} turns).`,
+        "success"
       );
     }
   } catch (err) {
     showFeedback(
       sourceFeedback,
-      err instanceof Error ? err.message : "Failed to communicate with active tab.",
+      err instanceof Error ? err.message : "Failed to read active tab.",
       "error"
     );
   } finally {
-    btnPull.disabled = false;
-    btnPull.textContent = origLabel;
+    btnPullSource.disabled = false;
+    btnPullSource.textContent = origLabel;
   }
 }
 
@@ -492,11 +544,7 @@ async function handleImportFile(file: File) {
       exportSelect.appendChild(opt);
     });
 
-    if (summaries.length > 1) {
-      exportPicker.classList.remove("hidden");
-    } else {
-      exportPicker.classList.add("hidden");
-    }
+    exportPicker.classList.toggle("hidden", summaries.length <= 1);
 
     const first = summaries[0]!;
     const ir = hydrateFromMappingJson(first.raw, { extractionMethod: "offline-export" });
@@ -515,12 +563,24 @@ async function handleImportFile(file: File) {
   }
 }
 
-async function handleInjectGemini() {
+async function handleParsePaste() {
+  clearFeedback(sourceFeedback);
+  const raw = pasteInput.value.trim();
+  if (!raw) {
+    showFeedback(sourceFeedback, "Paste a chat transcript or text first.", "warn");
+    return;
+  }
+  const ir = parsePastedConversationText(raw, pasteTitle.value);
+  await setLoadedConversation(ir, []);
+  showFeedback(sourceFeedback, `Compiled ${ir.turns.length} turn(s) from pasted text.`, "success");
+}
+
+async function handleInjectTarget() {
   if (!currentPacket) return;
   clearFeedback(deliveryFeedback);
-  btnInjectGemini.disabled = true;
-  const orig = btnInjectGemini.textContent;
-  btnInjectGemini.textContent = "Injecting into Gemini...";
+  btnInjectTarget.disabled = true;
+  const orig = btnInjectTarget.textContent;
+  btnInjectTarget.textContent = "Delivering...";
 
   try {
     const selectedAssets = currentAssets.filter((a) => !excludedAssetIds.has(a.blobId));
@@ -532,8 +592,9 @@ async function handleInjectGemini() {
       }))
     );
 
-    const res = await chrome.runtime.sendMessage<InjectGeminiResponse>({
-      type: "INJECT_GEMINI_HANDOFF",
+    const res = await chrome.runtime.sendMessage<InjectHandoffResponse>({
+      type: "INJECT_TARGET_HANDOFF",
+      target: targetSelect.value as TargetPlatform,
       payload: {
         handoffMarkdown: currentPacket.handoffMarkdown,
         handoffFilename: currentPacket.filename,
@@ -545,71 +606,114 @@ async function handleInjectGemini() {
     if (!res?.ok) {
       showFeedback(
         deliveryFeedback,
-        res?.error || "Injection did not complete. Use Copy Markdown or Download .zip below.",
+        res?.error || "Could not inject automatically. Use Copy .md or Download .zip.",
         "warn"
       );
       return;
     }
 
+    const fileNote = res.filesAttached > 0 ? `${res.filesAttached} file(s) attached` : "text inserted inline";
     showFeedback(
       deliveryFeedback,
-      `Ready in Gemini (${res.filesAttached} file(s) attached, prompt ${res.promptInserted ? "inserted" : "copied"}). Review & press Send.`,
+      `Delivered (${fileNote}, prompt ${res.promptInserted ? "ready" : "pending"}). Review & press Send.`,
       "success"
     );
   } catch (err) {
     showFeedback(
       deliveryFeedback,
-      err instanceof Error ? err.message : "Failed to reach Gemini tab.",
+      err instanceof Error ? err.message : "Failed to reach target tab.",
       "error"
     );
   } finally {
-    btnInjectGemini.disabled = false;
-    btnInjectGemini.textContent = orig;
+    btnInjectTarget.disabled = false;
+    btnInjectTarget.textContent = orig;
   }
 }
 
 async function handleCopyMarkdown() {
   if (!currentPacket) return;
-  const combined = `${currentPacket.primingPrompt}\n\n---\n\n${currentPacket.handoffMarkdown}`;
-  await navigator.clipboard.writeText(combined);
-  showFeedback(deliveryFeedback, "Copied priming prompt + handoff Markdown to clipboard.", "success");
+  try {
+    await navigator.clipboard.writeText(currentPacket.handoffMarkdown);
+    showFeedback(deliveryFeedback, `Copied clean ${currentPacket.filename} to clipboard.`, "success");
+  } catch (err) {
+    showFeedback(
+      deliveryFeedback,
+      err instanceof Error ? err.message : "Clipboard write failed.",
+      "error"
+    );
+  }
 }
 
 async function handleDownloadZip() {
   if (!currentPacket) return;
-  const encoder = new TextEncoder();
-  const entries = [
-    {
-      name: currentPacket.filename,
-      data: encoder.encode(currentPacket.handoffMarkdown),
-    },
-    {
-      name: "PRIMING_PROMPT.txt",
-      data: encoder.encode(currentPacket.primingPrompt + "\n"),
-    },
-  ];
+  clearFeedback(deliveryFeedback);
+  btnDownloadZip.disabled = true;
 
-  const selectedAssets = currentAssets.filter((a) => !excludedAssetIds.has(a.blobId));
-  for (const asset of selectedAssets) {
-    const bytes = new Uint8Array(await asset.blob.arrayBuffer());
-    entries.push({
-      name: `assets/${asset.filename}`,
-      data: bytes,
-    });
+  try {
+    const encoder = new TextEncoder();
+    const entries = [
+      {
+        name: currentPacket.filename,
+        data: encoder.encode(currentPacket.handoffMarkdown),
+      },
+      {
+        name: "PRIMING_PROMPT.txt",
+        data: encoder.encode(currentPacket.primingPrompt + "\n"),
+      },
+    ];
+
+    const selectedAssets = currentAssets.filter((a) => !excludedAssetIds.has(a.blobId));
+    for (const asset of selectedAssets) {
+      const bytes = new Uint8Array(await asset.blob.arrayBuffer());
+      entries.push({
+        name: `assets/${asset.filename}`,
+        data: bytes,
+      });
+    }
+
+    const zipBlob = await createZipBlob(entries);
+    const zipFilename = currentPacket.filename.replace(/\.md$/, ".zip");
+    const url = URL.createObjectURL(zipBlob);
+
+    if (typeof chrome !== "undefined" && chrome.downloads?.download) {
+      await chrome.downloads.download({
+        url,
+        filename: zipFilename,
+        saveAs: false,
+      });
+    } else {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = zipFilename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    showFeedback(deliveryFeedback, `Saved ${zipFilename} (${entries.length} files).`, "success");
+  } catch (err) {
+    showFeedback(
+      deliveryFeedback,
+      err instanceof Error ? `ZIP download failed: ${err.message}` : "ZIP download failed.",
+      "error"
+    );
+  } finally {
+    btnDownloadZip.disabled = false;
   }
-
-  const zipBlob = await createZipBlob(entries);
-  const url = URL.createObjectURL(zipBlob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = currentPacket.filename.replace(/\.md$/, ".zip");
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  showFeedback(deliveryFeedback, `Downloaded ${a.download} (${entries.length} files).`, "success");
 }
 
 // Event listeners
-btnPull.addEventListener("click", () => void handlePullFromChatGpt());
+for (const btn of modeTabs) {
+  btn.addEventListener("click", () => {
+    const mode = (btn.dataset.mode as "tab" | "file" | "paste") || "tab";
+    switchCaptureMode(mode);
+  });
+}
+
+btnPullSource.addEventListener("click", () => void handlePullActiveSource());
+btnParsePaste.addEventListener("click", () => void handleParsePaste());
 
 fileImportInput.addEventListener("change", () => {
   const file = fileImportInput.files?.[0];
@@ -648,6 +752,11 @@ for (const el of [optLatestCode, optTrimFiller, optCustomInst, optPii, optHandsh
   });
 }
 
+targetSelect.addEventListener("change", () => {
+  updateTargetButtonLabel();
+  syncSettingsFromControls();
+});
+
 btnToggleRedactions.addEventListener("click", () => {
   redactionDrawer.classList.toggle("hidden");
 });
@@ -656,7 +765,7 @@ btnToggleMedia.addEventListener("click", () => {
   mediaDrawer.classList.toggle("hidden");
 });
 
-btnInjectGemini.addEventListener("click", () => void handleInjectGemini());
+btnInjectTarget.addEventListener("click", () => void handleInjectTarget());
 btnCopyMd.addEventListener("click", () => void handleCopyMarkdown());
 btnDownloadZip.addEventListener("click", () => void handleDownloadZip());
 
@@ -666,8 +775,17 @@ btnTogglePreview.addEventListener("click", () => {
 
 btnCopyPrompt.addEventListener("click", async () => {
   if (!currentPacket) return;
-  await navigator.clipboard.writeText(currentPacket.primingPrompt);
-  showFeedback(deliveryFeedback, "Copied priming prompt to clipboard.", "success");
+  try {
+    const combined = `${currentPacket.primingPrompt}\n\n---\n\n${currentPacket.handoffMarkdown}`;
+    await navigator.clipboard.writeText(combined);
+    showFeedback(deliveryFeedback, "Copied priming prompt + handoff packet to clipboard.", "success");
+  } catch (err) {
+    showFeedback(
+      deliveryFeedback,
+      err instanceof Error ? err.message : "Clipboard write failed.",
+      "error"
+    );
+  }
 });
 
 chrome.runtime.onMessage.addListener((message: RuntimeMessage) => {
@@ -676,7 +794,6 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage) => {
   }
 });
 
-// Initialize Side Panel
 async function init() {
   settings = await loadSettings();
   applySettingsToControls(settings);
@@ -698,7 +815,7 @@ async function init() {
       recomputeAndRender();
     }
   } catch {
-    // Clean initial state if IndexedDB is empty
+    // Clean initial state
   }
 }
 

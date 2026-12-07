@@ -22,6 +22,7 @@ export interface MediaManifestItem {
   label: string;
   detail: string;
   blobId?: string;
+  count: number;
   requiresManualReupload: boolean;
 }
 
@@ -48,8 +49,21 @@ const ASSISTANT_OUTRO_PATTERNS = [
   /(?:^|\n+)(?:let me know if you (?:have any|need|want)|feel free to ask|hope this helps|would you like me to)[^\n]{0,140}$/i,
 ];
 
+/**
+ * Normalize ugly spacing/indentation artifacts from scraped DOM or OCR dumps
+ * while preserving readable Markdown structure and paragraphs.
+ */
+export function normalizeReadableSpacing(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, "").replace(/[ \t]{4,}/g, "  "))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export function trimAssistantFiller(text: string): string {
-  let out = text.trim();
+  let out = normalizeReadableSpacing(text);
   let prev = "";
   while (out !== prev) {
     prev = out;
@@ -61,7 +75,6 @@ export function trimAssistantFiller(text: string): string {
     }
     out = out.trim();
   }
-  // Collapse 3+ consecutive blank lines into 2
   return out.replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -72,9 +85,11 @@ function getArtifactGroupKey(block: Extract<ContentBlock, { kind: "code" | "canv
   if (block.artifactKey) {
     return `code:${block.artifactKey}`;
   }
-  // Heuristic fallback: group substantial code blocks of the same language if signature matches
   const firstLine = block.code.split("\n")[0]?.trim().slice(0, 60) ?? "";
-  if (block.code.split("\n").length >= 8 && /^(export |function |class |def |interface |type |CREATE TABLE)/i.test(firstLine)) {
+  if (
+    block.code.split("\n").length >= 8 &&
+    /^(export |function |class |def |interface |type |CREATE TABLE)/i.test(firstLine)
+  ) {
     const symbol = firstLine.replace(/[^a-zA-Z0-9_]/g, " ").trim().split(/\s+/).slice(0, 3).join("_");
     return `code:${block.language}:${symbol}`;
   }
@@ -99,10 +114,14 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
   const rawTokens = computeRawTurnTokens(ir.turns);
   let droppedNoiseTurns = 0;
 
-  // 1. Filter pure noise turns
+  // 1. Filter pure noise turns and internal tool plumbing turns
   const activeTurns: TurnNode[] = [];
   for (const turn of ir.turns) {
     if (turn.isNoise || turn.blocks.length === 0) {
+      droppedNoiseTurns += 1;
+      continue;
+    }
+    if (turn.role === "tool") {
       droppedNoiseTurns += 1;
       continue;
     }
@@ -133,135 +152,143 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
     });
   });
 
-  // 3. Transform turns with asymmetric weighting + temporal supersession + media manifest
+  // 3. Transform turns with asymmetric weighting + temporal supersession + deduplicated media manifest
   let supersededArtifacts = 0;
   const latestArtifacts: ArtifactSummary[] = [];
-  const mediaManifest: MediaManifestItem[] = [];
-  const seenMediaKeys = new Set<string>();
+  const manifestMap = new Map<string, MediaManifestItem>();
 
-  const cleanedTurns: TurnNode[] = activeTurns.map((turn, tIdx) => {
-    const nextBlocks: ContentBlock[] = [];
+  const addManifestItem = (key: string, item: Omit<MediaManifestItem, "count">) => {
+    const existing = manifestMap.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      manifestMap.set(key, { ...item, count: 1 });
+    }
+  };
 
-    turn.blocks.forEach((block, bIdx) => {
-      if (block.kind === "text") {
-        const text =
-          turn.role === "assistant" && options.compressAssistantFiller
-            ? trimAssistantFiller(block.text)
-            : block.text.trim();
-        if (text) {
-          nextBlocks.push({ kind: "text", text });
-        }
-        return;
-      }
+  const cleanedTurns: TurnNode[] = activeTurns
+    .map((turn, tIdx) => {
+      const nextBlocks: ContentBlock[] = [];
 
-      if (block.kind === "code" || block.kind === "canvas") {
-        const key = getArtifactGroupKey(block);
-        const occ = artifactOccurrences.get(key)!;
-        const isSuperseded =
-          options.keepLatestArtifactsOnly &&
-          occ.count > 1 &&
-          (tIdx !== occ.lastTurnIndex || bIdx !== occ.lastBlockIndex);
-
-        if (isSuperseded) {
-          supersededArtifacts += 1;
-          const label =
-            block.kind === "canvas"
-              ? `Canvas "${block.title}"`
-              : `${block.language || "code"} block`;
-          nextBlocks.push({
-            kind: "text",
-            text: `[Earlier ${label} omitted — superseded by latest revision in Turn ${occ.lastTurnIndex + 1}]`,
-          });
+      turn.blocks.forEach((block, bIdx) => {
+        if (block.kind === "text") {
+          const text =
+            turn.role === "assistant" && options.compressAssistantFiller
+              ? trimAssistantFiller(block.text)
+              : normalizeReadableSpacing(block.text);
+          if (text) {
+            nextBlocks.push({ kind: "text", text });
+          }
           return;
         }
 
-        if (block.kind === "canvas") {
-          latestArtifacts.push({
-            key,
-            kind: "canvas",
-            title: block.title,
-            language: block.language || "markdown",
-            content: block.content,
-            turnNumber: tIdx + 1,
-            versionCount: occ.count,
-          });
-        } else if (occ.count > 1 || block.artifactKey || block.code.split("\n").length >= 4) {
-          latestArtifacts.push({
-            key,
-            kind: "code",
-            title: block.filename || block.artifactKey || `${block.language} snippet`,
-            language: block.language || "text",
-            content: block.code,
-            turnNumber: tIdx + 1,
-            versionCount: occ.count,
-          });
+        if (block.kind === "code" || block.kind === "canvas") {
+          const key = getArtifactGroupKey(block);
+          const occ = artifactOccurrences.get(key)!;
+          const isSuperseded =
+            options.keepLatestArtifactsOnly &&
+            occ.count > 1 &&
+            (tIdx !== occ.lastTurnIndex || bIdx !== occ.lastBlockIndex);
+
+          if (isSuperseded) {
+            supersededArtifacts += 1;
+            const label =
+              block.kind === "canvas" ? `Canvas "${block.title}"` : `${block.language || "code"} block`;
+            nextBlocks.push({
+              kind: "text",
+              text: `[Earlier ${label} omitted — superseded by latest revision in Turn ${occ.lastTurnIndex + 1}]`,
+            });
+            return;
+          }
+
+          if (block.kind === "canvas") {
+            latestArtifacts.push({
+              key,
+              kind: "canvas",
+              title: block.title,
+              language: block.language || "markdown",
+              content: block.content,
+              turnNumber: tIdx + 1,
+              versionCount: occ.count,
+            });
+          } else if (occ.count > 1 || block.artifactKey || block.code.split("\n").length >= 4) {
+            latestArtifacts.push({
+              key,
+              kind: "code",
+              title: block.filename || block.artifactKey || `${block.language} snippet`,
+              language: block.language || "text",
+              content: block.code,
+              turnNumber: tIdx + 1,
+              versionCount: occ.count,
+            });
+          }
+
+          nextBlocks.push(block);
+          return;
         }
 
-        nextBlocks.push(block);
-        return;
-      }
-
-      if (block.kind === "image") {
-        const mediaKey = block.blobId || block.assetPointer || block.prompt || `img-${tIdx}-${bIdx}`;
-        if (!seenMediaKeys.has(mediaKey)) {
-          seenMediaKeys.add(mediaKey);
+        if (block.kind === "image") {
           if (block.origin === "ai-generated") {
-            mediaManifest.push({
+            const key = `ai:${block.prompt || "generated"}`;
+            addManifestItem(key, {
               kind: "image-generated",
-              label: "AI-Generated Image (omitted pixels)",
+              label: "AI-Generated Image (pixels omitted)",
               detail: block.prompt ? `Prompt: "${block.prompt}"` : "Generated image reference",
               requiresManualReupload: false,
             });
-          } else {
-            mediaManifest.push({
+          } else if (block.blobId) {
+            addManifestItem(`blob:${block.blobId}`, {
               kind: "image-upload",
               label: block.filename || "Uploaded Image",
-              detail: block.blobId
-                ? "Captured locally in IndexedDB for direct Gemini upload"
-                : "Original ChatGPT URL expired/unavailable — re-upload if visual details matter",
+              detail: "Captured locally for direct upload",
               blobId: block.blobId,
-              requiresManualReupload: !block.blobId,
+              requiresManualReupload: false,
+            });
+          } else {
+            // Group repeated unavailable image references cleanly instead of emitting 10+ duplicate lines
+            const groupKey = block.filename ? `missing-img:${block.filename}` : "missing-img:generic";
+            addManifestItem(groupKey, {
+              kind: "image-upload",
+              label: block.filename || "Uploaded Image",
+              detail: "Source URL expired/unavailable — re-upload original if visual details matter",
+              requiresManualReupload: true,
             });
           }
+          nextBlocks.push(block);
+          return;
         }
-        nextBlocks.push(block);
-        return;
-      }
 
-      if (block.kind === "file") {
-        const mediaKey = `file:${block.filename}`;
-        if (!seenMediaKeys.has(mediaKey)) {
-          seenMediaKeys.add(mediaKey);
-          mediaManifest.push({
+        if (block.kind === "file") {
+          addManifestItem(`file:${block.filename}`, {
             kind: "file",
             label: block.filename,
             detail: block.mimeType || "Uploaded document",
             requiresManualReupload: true,
           });
+          nextBlocks.push(block);
+          return;
         }
+
+        if (block.kind === "audio" || block.kind === "video") {
+          addManifestItem(`${block.kind}:${block.filename || "clip"}`, {
+            kind: block.kind,
+            label: block.filename || (block.kind === "audio" ? "Voice / Audio Clip" : "Video Attachment"),
+            detail:
+              block.kind === "audio" && block.transcript
+                ? "Transcript preserved inline"
+                : "Manual re-upload required if raw media inspection is needed",
+            requiresManualReupload: !(block.kind === "audio" && block.transcript),
+          });
+          nextBlocks.push(block);
+          return;
+        }
+
         nextBlocks.push(block);
-        return;
-      }
+      });
 
-      if (block.kind === "audio" || block.kind === "video") {
-        mediaManifest.push({
-          kind: block.kind,
-          label: block.filename || (block.kind === "audio" ? "Voice / Audio Clip" : "Video Attachment"),
-          detail:
-            block.kind === "audio" && block.transcript
-              ? "Transcript preserved inline"
-              : "Manual re-upload required if raw media inspection is needed",
-          requiresManualReupload: !(block.kind === "audio" && block.transcript),
-        });
-        nextBlocks.push(block);
-        return;
-      }
-
-      nextBlocks.push(block);
-    });
-
-    return { ...turn, blocks: nextBlocks };
-  }).filter((t) => t.blocks.length > 0);
+      return { ...turn, blocks: nextBlocks };
+    })
+    .filter((t) => t.blocks.length > 0);
 
   const cleanedIr: ConversationIR = {
     ...ir,
@@ -276,7 +303,7 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
   return {
     cleanedIr,
     latestArtifacts,
-    mediaManifest,
+    mediaManifest: Array.from(manifestMap.values()),
     stats: {
       rawTokens,
       cleanedTokens,

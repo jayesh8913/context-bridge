@@ -80,6 +80,8 @@ async function captureImageAssets(
 
   for (const node of Object.values(raw.mapping ?? {})) {
     const msg = node.message;
+    // Skip internal tool PDF page renders; capture only real user/assistant images
+    if (msg?.author?.role === "tool") continue;
     const parts = msg?.content?.parts;
     if (!Array.isArray(parts)) continue;
     const attachments = msg?.metadata?.attachments ?? [];

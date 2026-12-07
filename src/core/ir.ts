@@ -1,5 +1,24 @@
-export type SourcePlatform = "chatgpt" | "export-json";
-export type ExtractionMethod = "api-tree" | "dom-fallback" | "offline-export";
+export type SourcePlatform =
+  | "chatgpt"
+  | "claude"
+  | "gemini"
+  | "perplexity"
+  | "deepseek"
+  | "grok"
+  | "generic-web"
+  | "pasted-text"
+  | "export-json";
+
+export type TargetPlatform =
+  | "active-tab"
+  | "gemini"
+  | "chatgpt"
+  | "claude"
+  | "perplexity"
+  | "deepseek"
+  | "grok";
+
+export type ExtractionMethod = "api-tree" | "dom-fallback" | "offline-export" | "pasted-text";
 export type TurnRole = "user" | "assistant" | "tool" | "system";
 
 export type ContentBlock =
@@ -65,7 +84,7 @@ export interface TurnNode {
   role: TurnRole;
   createdAt?: number;
   blocks: ContentBlock[];
-  /** True when the turn only contained tool plumbing or empty thinking traces. */
+  /** True when the turn only contained internal tool plumbing or empty thinking traces. */
   isNoise?: boolean;
 }
 

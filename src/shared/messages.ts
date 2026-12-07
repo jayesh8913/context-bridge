@@ -1,4 +1,13 @@
-export type TabPlatform = "chatgpt" | "gemini" | "other";
+import type { SourcePlatform, TargetPlatform } from "../core/ir";
+
+export type TabPlatform =
+  | "chatgpt"
+  | "claude"
+  | "gemini"
+  | "perplexity"
+  | "deepseek"
+  | "grok"
+  | "other";
 
 export interface ActiveTabStatus {
   tabId?: number;
@@ -15,7 +24,6 @@ export interface SerializedAssetPayload {
   origin: "user-upload" | "ai-generated";
   assetPointer?: string;
   prompt?: string;
-  /** Base64 encoded bytes for messaging across extension contexts. */
   base64: string;
 }
 
@@ -38,7 +46,21 @@ export interface ExtractChatGptResponse {
   };
 }
 
-export interface InjectGeminiPayload {
+export interface ExtractUniversalResponse {
+  ok: boolean;
+  platform: SourcePlatform;
+  method?: "api-tree" | "dom-fallback";
+  conversationId?: string;
+  title?: string;
+  turns?: Array<{
+    role: "user" | "assistant";
+    text: string;
+    codeBlocks: Array<{ language: string; code: string }>;
+  }>;
+  error?: string;
+}
+
+export interface InjectHandoffPayload {
   handoffMarkdown: string;
   handoffFilename: string;
   primingPrompt: string;
@@ -49,7 +71,7 @@ export interface InjectGeminiPayload {
   }>;
 }
 
-export interface InjectGeminiResponse {
+export interface InjectHandoffResponse {
   ok: boolean;
   filesAttached: number;
   promptInserted: boolean;
@@ -59,7 +81,9 @@ export interface InjectGeminiResponse {
 
 export type RuntimeMessage =
   | { type: "GET_ACTIVE_TAB_STATUS" }
+  | { type: "EXTRACT_ACTIVE_SOURCE"; includeCustomInstructions?: boolean }
   | { type: "EXTRACT_ACTIVE_CHATGPT"; includeCustomInstructions?: boolean }
-  | { type: "INJECT_GEMINI_HANDOFF"; payload: InjectGeminiPayload }
-  | { type: "OPEN_OR_FOCUS_GEMINI" }
+  | { type: "EXTRACT_UNIVERSAL_THREAD" }
+  | { type: "INJECT_TARGET_HANDOFF"; target: TargetPlatform; payload: InjectHandoffPayload }
+  | { type: "INJECT_UNIVERSAL_HANDOFF"; payload: InjectHandoffPayload }
   | { type: "TAB_STATUS_CHANGED"; status: ActiveTabStatus };

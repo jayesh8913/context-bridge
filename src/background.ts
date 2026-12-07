@@ -1,24 +1,45 @@
+import type { TargetPlatform } from "./core/ir";
 import type { ActiveTabStatus, RuntimeMessage, TabPlatform } from "./shared/messages";
+
+const TARGET_URLS: Record<Exclude<TargetPlatform, "active-tab">, { url: string; patterns: string[] }> = {
+  gemini: { url: "https://gemini.google.com/app", patterns: ["https://gemini.google.com/*"] },
+  chatgpt: { url: "https://chatgpt.com/", patterns: ["https://chatgpt.com/*", "https://chat.openai.com/*"] },
+  claude: { url: "https://claude.ai/new", patterns: ["https://claude.ai/*"] },
+  perplexity: { url: "https://www.perplexity.ai/", patterns: ["https://www.perplexity.ai/*", "https://perplexity.ai/*"] },
+  deepseek: { url: "https://chat.deepseek.com/", patterns: ["https://chat.deepseek.com/*"] },
+  grok: { url: "https://grok.com/", patterns: ["https://grok.com/*"] },
+};
 
 function classifyUrl(url?: string): { platform: TabPlatform; conversationId?: string } {
   if (!url) return { platform: "other" };
   try {
     const u = new URL(url);
-    if (u.hostname === "chatgpt.com" || u.hostname === "chat.openai.com") {
+    const h = u.hostname.toLowerCase();
+    if (h === "chatgpt.com" || h === "chat.openai.com") {
       const match = u.pathname.match(/\/(?:c|share)\/([a-zA-Z0-9-]+)/);
       return { platform: "chatgpt", conversationId: match?.[1] };
     }
-    if (u.hostname === "gemini.google.com") {
-      return { platform: "gemini" };
+    if (h.endsWith("claude.ai")) {
+      const match = u.pathname.match(/\/chat\/([a-zA-Z0-9-]+)/);
+      return { platform: "claude", conversationId: match?.[1] };
     }
+    if (h.endsWith("gemini.google.com")) return { platform: "gemini" };
+    if (h.endsWith("perplexity.ai")) return { platform: "perplexity" };
+    if (h.endsWith("deepseek.com")) return { platform: "deepseek" };
+    if (h.endsWith("grok.com")) return { platform: "grok" };
   } catch {
     return { platform: "other" };
   }
   return { platform: "other" };
 }
 
-async function getActiveTabStatus(): Promise<ActiveTabStatus> {
+async function getActiveTab(): Promise<chrome.tabs.Tab | undefined> {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab;
+}
+
+async function getActiveTabStatus(): Promise<ActiveTabStatus> {
+  const tab = await getActiveTab();
   if (!tab) return { platform: "other" };
   const classified = classifyUrl(tab.url);
   return {
@@ -30,36 +51,57 @@ async function getActiveTabStatus(): Promise<ActiveTabStatus> {
   };
 }
 
-async function findTargetTab(platform: "chatgpt" | "gemini"): Promise<chrome.tabs.Tab | undefined> {
-  const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  const active = activeTabs[0];
-  if (active && classifyUrl(active.url).platform === platform) {
+async function sendWithOnDemandScript<T>(tabId: number, file: string, message: RuntimeMessage): Promise<T> {
+  try {
+    return await chrome.tabs.sendMessage<T>(tabId, message);
+  } catch {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: [file],
+    });
+    return await chrome.tabs.sendMessage<T>(tabId, message);
+  }
+}
+
+async function findOrCreateTargetTab(target: TargetPlatform): Promise<chrome.tabs.Tab | undefined> {
+  const active = await getActiveTab();
+  if (target === "active-tab") {
     return active;
   }
-  const patterns =
-    platform === "chatgpt"
-      ? ["https://chatgpt.com/*", "https://chat.openai.com/*"]
-      : ["https://gemini.google.com/*"];
-  const matching = await chrome.tabs.query({ url: patterns });
-  return matching[0];
+
+  const targetCfg = TARGET_URLS[target];
+  if (active && classifyUrl(active.url).platform === target) {
+    return active;
+  }
+
+  const matching = await chrome.tabs.query({ url: targetCfg.patterns });
+  if (matching[0]?.id) {
+    await chrome.tabs.update(matching[0].id, { active: true });
+    return matching[0];
+  }
+
+  const created = await chrome.tabs.create({ url: targetCfg.url, active: true });
+  await new Promise((r) => setTimeout(r, 2200));
+  return created;
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
 
-async function broadcastTabStatus() {
-  const status = await getActiveTabStatus();
-  chrome.runtime.sendMessage({ type: "TAB_STATUS_CHANGED", status } satisfies RuntimeMessage).catch(() => {});
+let statusTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleBroadcastTabStatus() {
+  if (statusTimer) clearTimeout(statusTimer);
+  statusTimer = setTimeout(async () => {
+    const status = await getActiveTabStatus();
+    chrome.runtime.sendMessage({ type: "TAB_STATUS_CHANGED", status } satisfies RuntimeMessage).catch(() => {});
+  }, 150);
 }
 
-chrome.tabs.onActivated.addListener(() => {
-  void broadcastTabStatus();
-});
-
+chrome.tabs.onActivated.addListener(() => scheduleBroadcastTabStatus());
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
   if (tab.active && (changeInfo.url || changeInfo.status === "complete")) {
-    void broadcastTabStatus();
+    scheduleBroadcastTabStatus();
   }
 });
 
@@ -71,84 +113,66 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
     return true;
   }
 
-  if (message.type === "EXTRACT_ACTIVE_CHATGPT") {
+  if (message.type === "EXTRACT_ACTIVE_SOURCE") {
     (async () => {
-      const tab = await findTargetTab("chatgpt");
-      if (!tab?.id) {
+      const tab = await getActiveTab();
+      if (!tab?.id || !tab.url || tab.url.startsWith("chrome://")) {
         sendResponse({
           ok: false,
-          error: "No ChatGPT tab found. Open a ChatGPT thread or import conversations.json below.",
+          error: "Open any AI chat tab (ChatGPT, Claude, Gemini, Perplexity, etc.) or use Import / Paste.",
         });
         return;
       }
-      try {
-        const res = await chrome.tabs.sendMessage(tab.id, message);
-        sendResponse(res);
-      } catch {
-        // Content script might not be injected if tab was open before extension reload
-        await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: ["content-chatgpt.js"],
+
+      const { platform } = classifyUrl(tab.url);
+      if (platform === "chatgpt") {
+        const res = await sendWithOnDemandScript(tab.id, "content-chatgpt.js", {
+          type: "EXTRACT_ACTIVE_CHATGPT",
+          includeCustomInstructions: message.includeCustomInstructions,
         });
-        const res = await chrome.tabs.sendMessage(tab.id, message);
         sendResponse(res);
+        return;
       }
+
+      const res = await sendWithOnDemandScript(tab.id, "content-universal.js", {
+        type: "EXTRACT_UNIVERSAL_THREAD",
+      });
+      sendResponse(res);
     })().catch((err: unknown) => {
       sendResponse({
         ok: false,
-        error: err instanceof Error ? err.message : "Could not reach ChatGPT tab.",
+        error: err instanceof Error ? err.message : "Could not read active tab.",
       });
     });
     return true;
   }
 
-  if (message.type === "INJECT_GEMINI_HANDOFF") {
+  if (message.type === "INJECT_TARGET_HANDOFF") {
     (async () => {
-      let tab = await findTargetTab("gemini");
-      if (!tab?.id) {
-        tab = await chrome.tabs.create({ url: "https://gemini.google.com/app", active: true });
-        await new Promise((r) => setTimeout(r, 2200));
-      } else if (!tab.active) {
-        await chrome.tabs.update(tab.id, { active: true });
-      }
-
-      if (!tab.id) {
-        sendResponse({ ok: false, filesAttached: 0, promptInserted: false, error: "Could not open Gemini tab." });
+      const tab = await findOrCreateTargetTab(message.target);
+      if (!tab?.id || !tab.url || tab.url.startsWith("chrome://")) {
+        sendResponse({
+          ok: false,
+          filesAttached: 0,
+          promptInserted: false,
+          error: "Open a target LLM tab first, or use Copy / Download .zip.",
+        });
         return;
       }
 
-      try {
-        const res = await chrome.tabs.sendMessage(tab.id, message);
-        sendResponse(res);
-      } catch {
-        await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: ["content-gemini.js"],
-        });
-        const res = await chrome.tabs.sendMessage(tab.id, message);
-        sendResponse(res);
-      }
+      const res = await sendWithOnDemandScript(tab.id, "content-universal.js", {
+        type: "INJECT_UNIVERSAL_HANDOFF",
+        payload: message.payload,
+      });
+      sendResponse(res);
     })().catch((err: unknown) => {
       sendResponse({
         ok: false,
         filesAttached: 0,
         promptInserted: false,
-        error: err instanceof Error ? err.message : "Failed to inject into Gemini.",
+        error: err instanceof Error ? err.message : "Failed to inject into target tab.",
       });
     });
-    return true;
-  }
-
-  if (message.type === "OPEN_OR_FOCUS_GEMINI") {
-    (async () => {
-      const existing = await findTargetTab("gemini");
-      if (existing?.id) {
-        await chrome.tabs.update(existing.id, { active: true });
-      } else {
-        await chrome.tabs.create({ url: "https://gemini.google.com/app", active: true });
-      }
-      sendResponse({ ok: true });
-    })().catch(() => sendResponse({ ok: false }));
     return true;
   }
 });

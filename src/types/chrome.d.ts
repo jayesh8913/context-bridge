@@ -72,4 +72,12 @@ declare namespace chrome {
     function setPanelBehavior(options: { openPanelOnActionClick: boolean }): Promise<void>;
     function open(options: { tabId?: number; windowId?: number }): Promise<void>;
   }
+
+  namespace downloads {
+    function download(options: {
+      url: string;
+      filename?: string;
+      saveAs?: boolean;
+    }): Promise<number>;
+  }
 }

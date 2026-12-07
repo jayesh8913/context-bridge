@@ -1,13 +1,20 @@
 {
   "manifest_version": 3,
-  "name": "Context Bridge — Cross-LLM State Migrator",
-  "version": "0.1.0",
-  "description": "Compile active ChatGPT threads, latest code/Canvas drafts, and media into a clean handoff packet for Gemini.",
-  "permissions": ["sidePanel", "activeTab", "scripting", "tabs"],
+  "name": "Context Bridge — Universal LLM State Migrator",
+  "version": "0.2.0",
+  "description": "Migrate active chat state, latest code/Canvas drafts, and media cleanly between any LLMs.",
+  "permissions": ["sidePanel", "activeTab", "scripting", "tabs", "downloads"],
   "host_permissions": [
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
-    "https://gemini.google.com/*"
+    "https://gemini.google.com/*",
+    "https://claude.ai/*",
+    "https://www.perplexity.ai/*",
+    "https://perplexity.ai/*",
+    "https://chat.deepseek.com/*",
+    "https://grok.com/*",
+    "https://chat.mistral.ai/*",
+    "https://poe.com/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -28,17 +35,5 @@
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
-  },
-  "content_scripts": [
-    {
-      "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
-      "js": ["content-chatgpt.js"],
-      "run_at": "document_idle"
-    },
-    {
-      "matches": ["https://gemini.google.com/*"],
-      "js": ["content-gemini.js"],
-      "run_at": "document_idle"
-    }
-  ]
+  }
 }

@@ -1,4 +1,4 @@
-import type { CapturedAsset, ConversationIR } from "../core/ir";
+import type { CapturedAsset, ConversationIR, TargetPlatform } from "../core/ir";
 
 const DB_NAME = "context_bridge_db";
 const DB_VERSION = 1;
@@ -12,6 +12,7 @@ export interface BridgeSettings {
   compressAssistantFiller: boolean;
   includeCustomInstructions: boolean;
   requireHandshake: boolean;
+  preferredTarget: TargetPlatform;
 }
 
 export const DEFAULT_SETTINGS: BridgeSettings = {
@@ -20,6 +21,7 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   compressAssistantFiller: true,
   includeCustomInstructions: true,
   requireHandshake: true,
+  preferredTarget: "active-tab",
 };
 
 function openDb(): Promise<IDBDatabase> {

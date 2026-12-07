@@ -4,6 +4,7 @@ import {
   parseChatGptExportJson,
   type RawChatGptConversation,
 } from "../src/adapters/source/chatgpt";
+import { parsePastedConversationText } from "../src/adapters/source/universal";
 import { runStageACompaction } from "../src/core/compactor/stage_a";
 import { buildZeroKeyHandoffPacket } from "../src/core/compactor/stage_b";
 import { redactConversationIR } from "../src/core/redactor";
@@ -65,7 +66,7 @@ const SAMPLE_CONV: RawChatGptConversation = {
     n3: {
       id: "n3",
       parent: "n2",
-      children: ["n4"],
+      children: ["n3_tool_call", "n4"],
       message: {
         id: "n3",
         author: { role: "assistant" },
@@ -73,10 +74,22 @@ const SAMPLE_CONV: RawChatGptConversation = {
         content: { content_type: "thoughts", parts: ["hidden chain of thought"] },
       },
     },
+    n3_tool_call: {
+      id: "n3_tool_call",
+      parent: "n3",
+      children: [],
+      message: {
+        id: "n3_tool_call",
+        recipient: "files",
+        author: { role: "assistant" },
+        create_time: 126,
+        content: { content_type: "code", text: "files.find('something')" },
+      },
+    },
     n4: {
       id: "n4",
       parent: "n3",
-      children: ["n5"],
+      children: ["n4_tool_dump", "n5"],
       message: {
         id: "n4",
         author: { role: "user" },
@@ -84,17 +97,31 @@ const SAMPLE_CONV: RawChatGptConversation = {
         content: {
           content_type: "multimodal_text",
           parts: [
-            {
-              content_type: "image_asset_pointer",
-              asset_pointer: "file-service://file-abc123",
-            },
+            { content_type: "image_asset_pointer", asset_pointer: "file-service://file-abc123" },
+            { content_type: "image_asset_pointer", asset_pointer: "file-service://file-def456" },
             "Update `auth.ts` to verify JWTs.",
           ],
         },
         metadata: {
           attachments: [
-            { id: "file-abc123", name: "arch.png", mime_type: "image/png" },
             { id: "file-pdf999", name: "security_spec.pdf", mime_type: "application/pdf" },
+          ],
+        },
+      },
+    },
+    n4_tool_dump: {
+      id: "n4_tool_dump",
+      parent: "n4",
+      children: [],
+      message: {
+        id: "n4_tool_dump",
+        author: { role: "tool" },
+        create_time: 132,
+        content: {
+          content_type: "text",
+          parts: [
+            "<PARSED TEXT FOR PAGE: 1 / 23> HUGE_OCR_DUMP",
+            { content_type: "image_asset_pointer", asset_pointer: "file-service://pdf-page-1" },
           ],
         },
       },
@@ -110,7 +137,7 @@ const SAMPLE_CONV: RawChatGptConversation = {
         content: {
           content_type: "text",
           parts: [
-            "Certainly! Here is `auth.ts`:\n```ts\nexport function verify(token: string) { return token.startsWith('eyJ'); }\n```",
+            '<badge color="success">Priority</badge> Here is `auth.ts`:\n```ts\nexport function verify(token: string) { return token.startsWith(\'eyJ\'); }\n``` <FileCite ref_id="turn0file0"/>',
           ],
         },
       },
@@ -118,14 +145,18 @@ const SAMPLE_CONV: RawChatGptConversation = {
   },
 };
 
-describe("ChatGPT tree hydration", () => {
-  test("isolates active branch and prunes abandoned forks & thinking traces", () => {
+describe("ChatGPT tree hydration & noise stripping", () => {
+  test("isolates active branch and strips tool plumbing, OCR dumps, and UI tags", () => {
     const ir = hydrateFromMappingJson(SAMPLE_CONV);
     expect(ir.id).toBe("conv-123");
-    expect(ir.branchStats.prunedBranches).toBe(1);
     const fullText = JSON.stringify(ir);
     expect(fullText).not.toContain("ABANDONED_FORK_SHOULD_NOT_APPEAR");
     expect(fullText).not.toContain("hidden chain of thought");
+    expect(fullText).not.toContain("HUGE_OCR_DUMP");
+    expect(fullText).not.toContain("files.find");
+    expect(fullText).not.toContain("<badge");
+    expect(fullText).not.toContain("<FileCite");
+    expect(fullText).toContain("Priority");
     expect(ir.turns.length).toBe(4);
   });
 
@@ -152,7 +183,6 @@ describe("Secret & PII redactor", () => {
     expect(serialized).toContain("postgres://admin:[REDACTED_DB_CREDENTIALS_1]@db.internal:5432/app");
     expect(findings.length).toBe(3);
 
-    // Unchecking a finding restores it
     const emailFinding = findings.find((f) => f.category === "EMAIL")!;
     const selective = redactConversationIR(ir, {
       includePii: true,
@@ -163,7 +193,7 @@ describe("Secret & PII redactor", () => {
 });
 
 describe("Stage A + Stage B Compaction", () => {
-  test("collapses superseded code drafts, trims assistant filler, and builds Zero-Key packet", () => {
+  test("collapses superseded code drafts, groups repeated media, and builds clean handoff", () => {
     const ir = hydrateFromMappingJson(SAMPLE_CONV);
     const { ir: redacted } = redactConversationIR(ir, { includePii: true });
     const stageA = runStageACompaction(redacted, {
@@ -177,11 +207,30 @@ describe("Stage A + Stage B Compaction", () => {
     expect(stageA.latestArtifacts[0]?.content).toContain("token.startsWith");
     expect(stageA.mediaManifest.some((m) => m.label === "security_spec.pdf")).toBe(true);
 
+    // Two generic unavailable uploaded images should be grouped into one entry with count: 2
+    const groupedImg = stageA.mediaManifest.find((m) => m.label === "Uploaded Image");
+    expect(groupedImg?.count).toBe(2);
+
     const packet = buildZeroKeyHandoffPacket(stageA, { requireHandshake: true });
-    expect(packet.handoffMarkdown).toContain("# Project Handoff Packet: Auth Service Migration");
+    expect(packet.handoffMarkdown).toContain("# Context Handoff: Auth Service Migration");
+    expect(packet.handoffMarkdown).toContain("Uploaded Image (x2)");
     expect(packet.handoffMarkdown).toContain("security_spec.pdf");
     expect(packet.handoffMarkdown).not.toContain("Let me know if you need anything else!");
-    expect(packet.primingPrompt).toContain("Handshake Verification");
+    expect(packet.primingPrompt).toContain("Continue this ongoing thread");
+  });
+});
+
+describe("Universal pasted transcript parser", () => {
+  test("parses multi-turn pasted chats from any LLM", () => {
+    const ir = parsePastedConversationText(
+      "User: Build a rate limiter\n\nClaude: Here is a token bucket:\n```ts\nconst limit = 10;\n```",
+      "Rate Limiter"
+    );
+    expect(ir.title).toBe("Rate Limiter");
+    expect(ir.turns.length).toBe(2);
+    expect(ir.turns[0]?.role).toBe("user");
+    expect(ir.turns[1]?.role).toBe("assistant");
+    expect(ir.turns[1]?.blocks[1]?.kind).toBe("code");
   });
 });
 

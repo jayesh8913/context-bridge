@@ -26,6 +26,7 @@ interface RawMappingNode {
 
 interface RawMessage {
   id?: string;
+  recipient?: string;
   author?: {
     role?: string;
     name?: string;
@@ -68,14 +69,25 @@ export interface ExportConversationSummary {
 
 const FENCE_RE = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
 
+/** Strip proprietary ChatGPT UI markup (<badge>, <FileCite>, private-use citation tokens). */
+export function stripChatGptUiMarkup(text: string): string {
+  return text
+    .replace(/<badge[^>]*>([\s\S]*?)<\/badge>/gi, "$1")
+    .replace(/<\/?(?:FileCite|ImageCite|cite|attribution)[^>]*\/?>/gi, "")
+    .replace(/\ue200[^\ue201]*\ue202/g, "")
+    .replace(/【\d+†[^】]*】/g, "")
+    .trim();
+}
+
 export function splitTextAndCodeBlocks(rawText: string): ContentBlock[] {
+  const cleaned = stripChatGptUiMarkup(rawText);
   const blocks: ContentBlock[] = [];
   let cursor = 0;
   FENCE_RE.lastIndex = 0;
 
   let match: RegExpExecArray | null;
-  while ((match = FENCE_RE.exec(rawText)) !== null) {
-    const before = rawText.slice(cursor, match.index).trim();
+  while ((match = FENCE_RE.exec(cleaned)) !== null) {
+    const before = cleaned.slice(cursor, match.index).trim();
     if (before) {
       blocks.push({ kind: "text", text: before });
     }
@@ -90,7 +102,7 @@ export function splitTextAndCodeBlocks(rawText: string): ContentBlock[] {
     cursor = match.index + match[0].length;
   }
 
-  const tail = rawText.slice(cursor).trim();
+  const tail = cleaned.slice(cursor).trim();
   if (tail) {
     blocks.push({ kind: "text", text: tail });
   }
@@ -120,7 +132,6 @@ function findLeafNodeId(mapping: Record<string, RawMappingNode>, currentNode?: s
   if (currentNode && mapping[currentNode]) {
     return currentNode;
   }
-  // Fallback: pick node with no children and highest create_time
   let bestId: string | null = null;
   let bestTime = -1;
   for (const [id, node] of Object.entries(mapping)) {
@@ -134,21 +145,54 @@ function findLeafNodeId(mapping: Record<string, RawMappingNode>, currentNode?: s
   return bestId;
 }
 
+function isInternalToolPlumbing(msg: RawMessage, role: TurnRole): boolean {
+  // Assistant calls directed to internal tools (python, files, web, browser, etc.)
+  if (
+    role === "assistant" &&
+    msg.recipient &&
+    msg.recipient !== "all" &&
+    !msg.recipient.startsWith("canmore")
+  ) {
+    return true;
+  }
+
+  if (role === "tool") {
+    const partsText = Array.isArray(msg.content?.parts)
+      ? msg.content.parts.filter((p): p is string => typeof p === "string").join("\n")
+      : msg.content?.text ?? "";
+
+    // Raw multi-page PDF OCR dumps & internal files.find JSON responses are tool plumbing
+    if (
+      partsText.includes("<PARSED TEXT FOR PAGE:") ||
+      partsText.includes("<IMAGE FOR PAGE:") ||
+      partsText.includes('"api_tool_source"')
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function extractMessageBlocks(msg: RawMessage): { blocks: ContentBlock[]; isNoise: boolean } {
   const blocks: ContentBlock[] = [];
   const content = msg.content;
   const contentType = content?.content_type ?? "text";
+  const role = normalizeRole(msg.author?.role);
 
   if (msg.metadata?.is_visually_hidden_from_conversation) {
     return { blocks: [], isNoise: true };
   }
 
-  // Thinking traces & reasoning recaps are stripped in Stage A unless explicit output exists.
   if (contentType === "thoughts" || contentType === "reasoning_recap") {
     return { blocks: [], isNoise: true };
   }
 
-  // Canvas / textdoc metadata if embedded directly
+  // Filter out internal tool-call plumbing & raw PDF OCR/files.find tool dumps
+  if (isInternalToolPlumbing(msg, role)) {
+    return { blocks: [], isNoise: true };
+  }
+
   if (msg.metadata?.canvas?.content) {
     const c = msg.metadata.canvas;
     blocks.push({
@@ -161,11 +205,13 @@ function extractMessageBlocks(msg: RawMessage): { blocks: ContentBlock[]; isNois
     });
   }
 
-  // Attachments declared in metadata (PDFs, CSVs, images)
   const attachments = msg.metadata?.attachments ?? [];
   const handledFilenames = new Set<string>();
 
   if (contentType === "code" && typeof content?.text === "string") {
+    if (role === "tool") {
+      return { blocks: [], isNoise: true };
+    }
     blocks.push({
       kind: "code",
       language: content.language || "python",
@@ -173,19 +219,23 @@ function extractMessageBlocks(msg: RawMessage): { blocks: ContentBlock[]; isNois
       artifactKey: "code-interpreter",
     });
   } else if (contentType === "execution_output" && typeof content?.text === "string") {
+    const summaryText = content.text.trim();
+    if (!summaryText) return { blocks: [], isNoise: true };
     blocks.push({
       kind: "tool_summary",
       toolName: msg.author?.name || "code_interpreter",
-      summary: content.text.slice(0, 600),
+      summary: summaryText.slice(0, 400),
     });
   } else if (Array.isArray(content?.parts)) {
     for (const part of content.parts) {
       if (typeof part === "string") {
-        const parsed = splitTextAndCodeBlocks(part);
-        blocks.push(...parsed);
+        blocks.push(...splitTextAndCodeBlocks(part));
       } else if (part && typeof part === "object") {
         const ctype = part.content_type;
         if (ctype === "image_asset_pointer" || part.asset_pointer) {
+          // Ignore internal tool-generated PDF page renders
+          if (role === "tool") continue;
+
           const isDalle = Boolean(part.metadata?.dalle?.prompt);
           const matchingAtt = attachments.find((a) => a.id && part.asset_pointer?.includes(a.id));
           if (matchingAtt?.name) handledFilenames.add(matchingAtt.name);
@@ -222,7 +272,6 @@ function extractMessageBlocks(msg: RawMessage): { blocks: ContentBlock[]; isNois
     blocks.push(...splitTextAndCodeBlocks(content.text));
   }
 
-  // Non-image attachments (PDFs, CSVs, etc.)
   for (const att of attachments) {
     if (!att.name || handledFilenames.has(att.name)) continue;
     if (att.mime_type?.startsWith("image/")) continue;
@@ -234,7 +283,6 @@ function extractMessageBlocks(msg: RawMessage): { blocks: ContentBlock[]; isNois
     });
   }
 
-  const role = normalizeRole(msg.author?.role);
   const isNoise =
     blocks.length === 0 ||
     (role === "system" && contentType === "text" && blocks.every((b) => b.kind === "text" && !b.text.trim()));
@@ -294,8 +342,6 @@ export function hydrateFromMappingJson(
     });
   }
 
-  // Estimate pruned branches by counting nodes in mapping that aren't on the active path
-  // and subtracting empty structural root nodes.
   const prunedNodes = Math.max(0, totalNodes - activeChain.length);
 
   return {
@@ -320,6 +366,7 @@ export function hydrateFromMappingJson(
 export function hydrateFromDomFallback(params: {
   conversationId: string;
   title: string;
+  sourcePlatform?: ConversationIR["sourcePlatform"];
   sourceUrl?: string;
   turns: Array<{
     role: "user" | "assistant";
@@ -338,6 +385,7 @@ export function hydrateFromDomFallback(params: {
         kind: "code",
         language: cb.language || "text",
         code: cb.code,
+        artifactKey: inferCodeArtifactKey(cb.language || "text", t.text),
       });
     }
     return {
@@ -350,8 +398,8 @@ export function hydrateFromDomFallback(params: {
   return {
     schemaVersion: 1,
     id: params.conversationId,
-    title: params.title || "Shared ChatGPT Thread",
-    sourcePlatform: "chatgpt",
+    title: params.title || "Web LLM Thread",
+    sourcePlatform: params.sourcePlatform ?? "chatgpt",
     extractionMethod: "dom-fallback",
     extractedAt: Date.now(),
     sourceUrl: params.sourceUrl,

@@ -86,4 +86,5 @@ export type RuntimeMessage =
   | { type: "EXTRACT_UNIVERSAL_THREAD" }
   | { type: "INJECT_TARGET_HANDOFF"; target: TargetPlatform; payload: InjectHandoffPayload }
   | { type: "INJECT_UNIVERSAL_HANDOFF"; payload: InjectHandoffPayload }
+  | { type: "DISMISS_PANEL" }
   | { type: "TAB_STATUS_CHANGED"; status: ActiveTabStatus };

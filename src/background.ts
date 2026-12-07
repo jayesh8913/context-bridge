@@ -10,6 +10,9 @@ const TARGET_URLS: Record<Exclude<TargetPlatform, "active-tab">, { url: string; 
   grok: { url: "https://grok.com/", patterns: ["https://grok.com/*"] },
 };
 
+const manuallyEnabledTabs = new Set<number>();
+let panelSessionActive = false;
+
 function classifyUrl(url?: string): { platform: TabPlatform; conversationId?: string } {
   if (!url) return { platform: "other" };
   try {
@@ -51,6 +54,23 @@ async function getActiveTabStatus(): Promise<ActiveTabStatus> {
   };
 }
 
+async function syncSidePanelForTab(tab?: chrome.tabs.Tab) {
+  if (!tab?.id) return;
+  const { platform } = classifyUrl(tab.url);
+  const shouldEnable =
+    (panelSessionActive && platform !== "other") || manuallyEnabledTabs.has(tab.id);
+
+  try {
+    await chrome.sidePanel.setOptions(
+      shouldEnable
+        ? { tabId: tab.id, path: "sidepanel.html", enabled: true }
+        : { tabId: tab.id, enabled: false }
+    );
+  } catch {
+    // Ignore restricted chrome:// tabs
+  }
+}
+
 async function sendWithOnDemandScript<T>(tabId: number, file: string, message: RuntimeMessage): Promise<T> {
   try {
     return await chrome.tabs.sendMessage<T>(tabId, message);
@@ -85,17 +105,38 @@ async function findOrCreateTargetTab(target: TargetPlatform): Promise<chrome.tab
   return created;
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+function initSidePanelDefaults() {
+  // Tab-scoped Side Panel: stays hidden (so unpinned icon disappears) when switching to non-AI tabs.
+  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
+  chrome.sidePanel.setOptions({ enabled: false }).catch(() => {});
+}
+
+chrome.runtime.onInstalled.addListener(() => initSidePanelDefaults());
+chrome.runtime.onStartup.addListener(() => initSidePanelDefaults());
+
+chrome.action.onClicked.addListener((tab) => {
+  if (!tab.id) return;
+  panelSessionActive = true;
+  manuallyEnabledTabs.add(tab.id);
+
+  // Must invoke setOptions + open synchronously within the click gesture
+  void chrome.sidePanel.setOptions({
+    tabId: tab.id,
+    path: "sidepanel.html",
+    enabled: true,
+  });
+  void chrome.sidePanel.open({ tabId: tab.id });
 });
 
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleBroadcastTabStatus() {
   if (statusTimer) clearTimeout(statusTimer);
   statusTimer = setTimeout(async () => {
+    const tab = await getActiveTab();
+    await syncSidePanelForTab(tab);
     const status = await getActiveTabStatus();
     chrome.runtime.sendMessage({ type: "TAB_STATUS_CHANGED", status } satisfies RuntimeMessage).catch(() => {});
-  }, 150);
+  }, 120);
 }
 
 chrome.tabs.onActivated.addListener(() => scheduleBroadcastTabStatus());
@@ -110,6 +151,19 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
     getActiveTabStatus()
       .then((status) => sendResponse(status))
       .catch(() => sendResponse({ platform: "other" } satisfies ActiveTabStatus));
+    return true;
+  }
+
+  if (message.type === "DISMISS_PANEL") {
+    (async () => {
+      panelSessionActive = false;
+      manuallyEnabledTabs.clear();
+      const tab = await getActiveTab();
+      if (tab?.id) {
+        await chrome.sidePanel.setOptions({ tabId: tab.id, enabled: false }).catch(() => {});
+      }
+      sendResponse({ ok: true });
+    })().catch(() => sendResponse({ ok: false }));
     return true;
   }
 
@@ -155,7 +209,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
           ok: false,
           filesAttached: 0,
           promptInserted: false,
-          error: "Open a target LLM tab first, or use Copy / Download .zip.",
+          error: "Open a target LLM tab first, or use Copy / Save .zip.",
         });
         return;
       }

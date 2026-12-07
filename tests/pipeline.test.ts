@@ -7,6 +7,7 @@ import {
 import { parsePastedConversationText } from "../src/adapters/source/universal";
 import { runStageACompaction } from "../src/core/compactor/stage_a";
 import { buildZeroKeyHandoffPacket } from "../src/core/compactor/stage_b";
+import { mergeConversationsIR } from "../src/core/merge";
 import { redactConversationIR } from "../src/core/redactor";
 import { createZipBlob, readZipFileEntry } from "../src/core/zip";
 
@@ -238,6 +239,45 @@ describe("Universal pasted transcript parser", () => {
     expect(ir.turns[0]?.role).toBe("user");
     expect(ir.turns[1]?.role).toBe("assistant");
     expect(ir.turns[1]?.blocks[1]?.kind).toBe("code");
+  });
+});
+
+describe("Multi-chat context combiner", () => {
+  test("merges two chats from different LLMs with source boundaries and artifact dedup", () => {
+    const chatA = parsePastedConversationText(
+      "User: Design auth schema.\nAssistant:\n```ts\nexport const v = 1;\n```",
+      "Backend Auth"
+    );
+    const chatB = parsePastedConversationText(
+      "User: Update auth schema and build UI.\nAssistant:\n```ts\nexport const v = 2;\n```",
+      "Frontend UI"
+    );
+
+    const merged = mergeConversationsIR(
+      [
+        { ir: chatA, assets: [] },
+        { ir: chatB, assets: [] },
+      ],
+      { title: "Fullstack Auth Spec" }
+    );
+
+    expect(merged.ir.title).toBe("Fullstack Auth Spec");
+    expect(merged.ir.sourcePlatform).toBe("combined");
+    expect(merged.ir.sourceThreads?.length).toBe(2);
+    expect(merged.ir.turns.length).toBe(4);
+
+    const stageA = runStageACompaction(merged.ir, {
+      keepLatestArtifactsOnly: true,
+      compressAssistantFiller: true,
+      includeCustomInstructions: true,
+      includeDocumentExtracts: true,
+    });
+    const packet = buildZeroKeyHandoffPacket(stageA, { requireHandshake: true });
+
+    expect(packet.handoffMarkdown).toContain("## Combined Sources");
+    expect(packet.handoffMarkdown).toContain("### Source 1: Backend Auth");
+    expect(packet.handoffMarkdown).toContain("### Source 2: Frontend UI");
+    expect(packet.primingPrompt).toContain("all 2 combined chat threads");
   });
 });
 

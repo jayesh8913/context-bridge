@@ -7,7 +7,8 @@ export type SourcePlatform =
   | "grok"
   | "generic-web"
   | "pasted-text"
-  | "export-json";
+  | "export-json"
+  | "combined";
 
 export type TargetPlatform =
   | "active-tab"
@@ -18,7 +19,12 @@ export type TargetPlatform =
   | "deepseek"
   | "grok";
 
-export type ExtractionMethod = "api-tree" | "dom-fallback" | "offline-export" | "pasted-text";
+export type ExtractionMethod =
+  | "api-tree"
+  | "dom-fallback"
+  | "offline-export"
+  | "pasted-text"
+  | "merged";
 export type TurnRole = "user" | "assistant" | "tool" | "system";
 
 export type ContentBlock =
@@ -87,6 +93,14 @@ export interface TurnNode {
   blocks: ContentBlock[];
   /** True when the turn only contained internal tool plumbing or empty thinking traces. */
   isNoise?: boolean;
+  /** Index into `ConversationIR.sourceThreads` when multiple chats are combined. */
+  sourceThreadIndex?: number;
+}
+
+export interface SourceThreadMeta {
+  id: string;
+  title: string;
+  sourcePlatform: SourcePlatform;
 }
 
 export interface BranchStats {
@@ -114,6 +128,7 @@ export interface ConversationIR {
   modelSlug?: string;
   branchStats: BranchStats;
   hiddenContext?: HiddenSystemContext;
+  sourceThreads?: SourceThreadMeta[];
   turns: TurnNode[];
 }
 

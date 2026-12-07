@@ -27,6 +27,16 @@ declare namespace chrome {
     const onInstalled: {
       addListener(callback: () => void): void;
     };
+
+    const onStartup: {
+      addListener(callback: () => void): void;
+    };
+  }
+
+  namespace action {
+    const onClicked: {
+      addListener(callback: (tab: tabs.Tab) => void): void;
+    };
   }
 
   namespace tabs {
@@ -70,6 +80,11 @@ declare namespace chrome {
 
   namespace sidePanel {
     function setPanelBehavior(options: { openPanelOnActionClick: boolean }): Promise<void>;
+    function setOptions(options: {
+      tabId?: number;
+      path?: string;
+      enabled?: boolean;
+    }): Promise<void>;
     function open(options: { tabId?: number; windowId?: number }): Promise<void>;
   }
 

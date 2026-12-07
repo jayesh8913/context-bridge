@@ -216,11 +216,16 @@ async function handleUniversalExtract(): Promise<ExtractUniversalResponse> {
     };
   }
 
+  const pathSlug = window.location.pathname
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+
   return {
     ok: true,
     platform,
     method: "dom-fallback",
-    conversationId: `${platform}-${Date.now()}`,
+    conversationId: pathSlug ? `${platform}-${pathSlug}` : `${platform}-${Date.now()}`,
     title: cleanPageTitle(platform),
     turns,
   };

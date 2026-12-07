@@ -358,6 +358,7 @@ function extractMessageBlocks(msg: RawMessage): { blocks: ContentBlock[]; isNois
 export function hydrateFromMappingJson(
   raw: RawChatGptConversation,
   options?: {
+    fallbackId?: string;
     sourceUrl?: string;
     hiddenContext?: HiddenSystemContext;
     extractionMethod?: ConversationIR["extractionMethod"];
@@ -449,7 +450,7 @@ export function hydrateFromMappingJson(
 
   return {
     schemaVersion: 1,
-    id: raw.conversation_id || raw.id || `conv-${Date.now()}`,
+    id: raw.conversation_id || raw.id || options?.fallbackId || `conv-${Date.now()}`,
     title: raw.title?.trim() || "Untitled ChatGPT Thread",
     sourcePlatform: options?.extractionMethod === "offline-export" ? "export-json" : "chatgpt",
     extractionMethod: options?.extractionMethod ?? "api-tree",

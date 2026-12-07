@@ -45,6 +45,14 @@ export function buildZeroKeyHandoffPacket(
   );
   pushBlank(lines);
 
+  if (cleanedIr.sourceThreads && cleanedIr.sourceThreads.length > 1) {
+    lines.push("## Combined Sources");
+    cleanedIr.sourceThreads.forEach((src, idx) => {
+      lines.push(`${idx + 1}. **${src.title}** (${src.sourcePlatform})`);
+    });
+    pushBlank(lines);
+  }
+
   // 1. User Preferences / Custom Instructions
   const custom = cleanedIr.hiddenContext?.customInstructions;
   const memories = cleanedIr.hiddenContext?.memoryEntries;
@@ -96,7 +104,23 @@ export function buildZeroKeyHandoffPacket(
   lines.push("## Active Conversation");
   pushBlank(lines);
 
+  let lastThreadIndex: number | undefined;
   cleanedIr.turns.forEach((turn, idx) => {
+    if (
+      cleanedIr.sourceThreads &&
+      cleanedIr.sourceThreads.length > 1 &&
+      turn.sourceThreadIndex !== undefined &&
+      turn.sourceThreadIndex !== lastThreadIndex
+    ) {
+      lastThreadIndex = turn.sourceThreadIndex;
+      const src = cleanedIr.sourceThreads[turn.sourceThreadIndex];
+      if (src) {
+        if (idx > 0) lines.push("---");
+        lines.push(`### Source ${turn.sourceThreadIndex + 1}: ${src.title} (${src.sourcePlatform})`);
+        pushBlank(lines);
+      }
+    }
+
     const roleLabel =
       turn.role === "user"
         ? "USER"
@@ -163,8 +187,11 @@ export function buildZeroKeyHandoffPacket(
   const handoffMarkdown = lines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
   const filename = `${safeFileSlug(cleanedIr.title)}_handoff.md`;
 
+  const isCombined = Boolean(cleanedIr.sourceThreads && cleanedIr.sourceThreads.length > 1);
   const primingLines = [
-    `Continue this ongoing thread using the attached \`${filename}\` as ground truth.`,
+    isCombined
+      ? `Continue this ongoing work by synthesizing all ${cleanedIr.sourceThreads!.length} combined chat threads in the attached \`${filename}\` as ground truth.`
+      : `Continue this ongoing thread using the attached \`${filename}\` as ground truth.`,
     "Prioritize [USER] constraints, confirmed decisions (including rejected alternatives), and the latest artifacts.",
   ];
 

@@ -8,6 +8,7 @@ import { hydrateUniversalTurns, parsePastedConversationText } from "../adapters/
 import { runStageACompaction, type StageAResult } from "../core/compactor/stage_a";
 import { buildZeroKeyHandoffPacket, type CompiledHandoffPacket } from "../core/compactor/stage_b";
 import type { CapturedAsset, ConversationIR, TargetPlatform } from "../core/ir";
+import { mergeConversationsIR } from "../core/merge";
 import { redactConversationIR, type RedactionFinding } from "../core/redactor";
 import { formatTokenCount } from "../core/tokens";
 import { createZipBlob, readZipFileEntry } from "../core/zip";
@@ -42,6 +43,7 @@ import {
 
 // DOM references
 const tabBadge = document.getElementById("tab-badge") as HTMLElement;
+const btnDismissPanel = document.getElementById("btn-dismiss-panel") as HTMLButtonElement;
 const btnToggleHistory = document.getElementById("btn-toggle-history") as HTMLButtonElement;
 const historyCountEl = document.getElementById("history-count") as HTMLElement;
 const historyPanel = document.getElementById("history-panel") as HTMLElement;
@@ -50,6 +52,10 @@ const storageMeterFill = document.getElementById("storage-meter-fill") as HTMLEl
 const storageCapSelect = document.getElementById("storage-cap-select") as HTMLSelectElement;
 const evictionPolicySelect = document.getElementById("eviction-policy-select") as HTMLSelectElement;
 const historyListEl = document.getElementById("history-list") as HTMLElement;
+const combineBar = document.getElementById("combine-bar") as HTMLElement;
+const combineTitleInput = document.getElementById("combine-title-input") as HTMLInputElement;
+const btnCombineSelected = document.getElementById("btn-combine-selected") as HTMLButtonElement;
+const btnClearSelection = document.getElementById("btn-clear-selection") as HTMLButtonElement;
 const btnClearUnpinned = document.getElementById("btn-clear-unpinned") as HTMLButtonElement;
 const btnStripAllBlobs = document.getElementById("btn-strip-all-blobs") as HTMLButtonElement;
 const btnClearAllStorage = document.getElementById("btn-clear-all-storage") as HTMLButtonElement;
@@ -106,7 +112,9 @@ const deliverySection = document.getElementById("delivery-section") as HTMLEleme
 const targetSelect = document.getElementById("target-select") as HTMLSelectElement;
 const btnInjectTarget = document.getElementById("btn-inject-target") as HTMLButtonElement;
 const btnCopyMd = document.getElementById("btn-copy-md") as HTMLButtonElement;
+const btnSaveMd = document.getElementById("btn-save-md") as HTMLButtonElement;
 const btnDownloadZip = document.getElementById("btn-download-zip") as HTMLButtonElement;
+const btnShareHandoff = document.getElementById("btn-share-handoff") as HTMLButtonElement;
 const btnTogglePreview = document.getElementById("btn-toggle-preview") as HTMLButtonElement;
 const deliveryFeedback = document.getElementById("delivery-feedback") as HTMLElement;
 const previewWrap = document.getElementById("preview-wrap") as HTMLElement;
@@ -126,6 +134,7 @@ let currentPacket: CompiledHandoffPacket | null = null;
 let currentFindings: RedactionFinding[] = [];
 let thumbUrls: string[] = [];
 let clearAllArmedUntil = 0;
+let selectedCombineIds: string[] = [];
 
 const PLATFORM_LABELS: Record<string, string> = {
   chatgpt: "ChatGPT",
@@ -275,12 +284,26 @@ function applySettingsToControls(s: BridgeSettings) {
   updateTargetButtonLabel();
 }
 
+function updateCombineBar() {
+  if (selectedCombineIds.length >= 2) {
+    combineBar.classList.remove("hidden");
+    btnCombineSelected.textContent = `Combine (${selectedCombineIds.length}) chats`;
+  } else {
+    combineBar.classList.add("hidden");
+  }
+}
+
 async function refreshHistoryAndStorageUI() {
   try {
     const [summaries, usage] = await Promise.all([
       listHistorySummaries(),
       getStorageUsageSummary(settings),
     ]);
+
+    // Prune any deleted IDs from combine selection
+    const validIds = new Set(summaries.map((s) => s.id));
+    selectedCombineIds = selectedCombineIds.filter((id) => validIds.has(id));
+    updateCombineBar();
 
     historyCountEl.textContent = String(summaries.length);
     storageUsageLabel.textContent = `${formatBytes(usage.totalBytes)} / ${settings.storageCapMb} MB`;
@@ -312,17 +335,37 @@ async function refreshHistoryAndStorageUI() {
       const top = document.createElement("div");
       top.className = "history-item-top";
 
+      const checkWrap = document.createElement("div");
+      checkWrap.className = "history-item-check";
+
+      const selBox = document.createElement("input");
+      selBox.type = "checkbox";
+      selBox.title = "Select to combine chats";
+      selBox.checked = selectedCombineIds.includes(item.id);
+      selBox.addEventListener("click", (e) => e.stopPropagation());
+      selBox.addEventListener("change", () => {
+        if (selBox.checked) {
+          if (!selectedCombineIds.includes(item.id)) selectedCombineIds.push(item.id);
+        } else {
+          selectedCombineIds = selectedCombineIds.filter((id) => id !== item.id);
+        }
+        updateCombineBar();
+      });
+
       const titleBtn = document.createElement("span");
       titleBtn.className = "history-item-title";
       titleBtn.textContent = item.title;
-      titleBtn.title = "Load this thread";
+      titleBtn.title = "Click to load this chat";
       titleBtn.addEventListener("click", () => void handleLoadHistoryThread(item.id));
+
+      checkWrap.appendChild(selBox);
+      checkWrap.appendChild(titleBtn);
 
       const sizeTag = document.createElement("span");
       sizeTag.className = "mono-meta";
       sizeTag.textContent = formatBytes(item.totalBytes);
 
-      top.appendChild(titleBtn);
+      top.appendChild(checkWrap);
       top.appendChild(sizeTag);
 
       const meta = document.createElement("div");
@@ -397,15 +440,28 @@ async function refreshHistoryAndStorageUI() {
 
 async function handleLoadHistoryThread(id: string) {
   clearFeedback(historyFeedback);
-  const loaded = await loadConversationById(id);
-  if (!loaded.ir) return;
-  excludedAssetIds.clear();
-  ignoredFindingIds.clear();
-  currentAssets = loaded.assets;
-  currentIr = attachAssetsToIr(loaded.ir, loaded.assets);
-  recomputeAndRender();
-  await refreshHistoryAndStorageUI();
-  showFeedback(sourceFeedback, `Loaded "${currentIr.title}" from local history.`, "info");
+  try {
+    const loaded = await loadConversationById(id);
+    if (!loaded.ir) {
+      showFeedback(historyFeedback, "Could not find that saved thread in IndexedDB.", "warn");
+      return;
+    }
+    excludedAssetIds.clear();
+    ignoredFindingIds.clear();
+    currentAssets = loaded.assets;
+    currentIr = attachAssetsToIr(loaded.ir, loaded.assets);
+    recomputeAndRender();
+    historyPanel.classList.add("hidden");
+    btnToggleHistory.setAttribute("aria-expanded", "false");
+    await refreshHistoryAndStorageUI();
+    showFeedback(sourceFeedback, `Loaded "${currentIr.title}" from local history.`, "info");
+  } catch (err) {
+    showFeedback(
+      historyFeedback,
+      err instanceof Error ? err.message : "Failed to load thread from IndexedDB.",
+      "error"
+    );
+  }
 }
 
 function recomputeAndRender() {
@@ -669,6 +725,7 @@ async function handlePullActiveSource() {
 
     if ("rawConversation" in res && res.rawConversation) {
       const ir = hydrateFromMappingJson(res.rawConversation as RawChatGptConversation, {
+        fallbackId: res.conversationId,
         extractionMethod: "api-tree",
         hiddenContext: res.customInstructions
           ? { customInstructions: res.customInstructions }
@@ -857,6 +914,125 @@ async function handleCopyMarkdown() {
   }
 }
 
+async function handleCombineSelected() {
+  clearFeedback(historyFeedback);
+  if (selectedCombineIds.length < 2) return;
+
+  btnCombineSelected.disabled = true;
+  try {
+    const loaded = await Promise.all(selectedCombineIds.map((id) => loadConversationById(id)));
+    const valid = loaded
+      .filter((item): item is { ir: ConversationIR; assets: CapturedAsset[] } => item.ir !== null)
+      .map((item) => ({ ir: attachAssetsToIr(item.ir, item.assets), assets: item.assets }));
+
+    if (valid.length < 2) {
+      showFeedback(historyFeedback, "Need at least 2 saved threads to combine.", "warn");
+      return;
+    }
+
+    const merged = mergeConversationsIR(valid, { title: combineTitleInput.value });
+    excludedAssetIds.clear();
+    ignoredFindingIds.clear();
+    currentAssets = merged.assets;
+    currentIr = merged.ir;
+    recomputeAndRender();
+
+    historyPanel.classList.add("hidden");
+    btnToggleHistory.setAttribute("aria-expanded", "false");
+    showFeedback(
+      sourceFeedback,
+      `Combined ${valid.length} chats (${currentIr.turns.length} turns, ${currentAssets.length} file(s)). Ready to share or send.`,
+      "success"
+    );
+  } catch (err) {
+    showFeedback(
+      historyFeedback,
+      err instanceof Error ? err.message : "Failed to combine selected chats.",
+      "error"
+    );
+  } finally {
+    btnCombineSelected.disabled = false;
+  }
+}
+
+async function downloadBlobFile(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  let downloaded = false;
+  if (typeof chrome !== "undefined" && chrome.downloads?.download) {
+    try {
+      await chrome.downloads.download({
+        url,
+        filename,
+        saveAs: false,
+      });
+      downloaded = true;
+    } catch {
+      // Fall through to anchor download
+    }
+  }
+
+  if (!downloaded) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+  setTimeout(() => URL.revokeObjectURL(url), 15000);
+}
+
+async function handleSaveMarkdownFile() {
+  if (!currentPacket) return;
+  clearFeedback(deliveryFeedback);
+  try {
+    const mdBlob = new Blob([currentPacket.handoffMarkdown], { type: "text/markdown;charset=utf-8" });
+    await downloadBlobFile(mdBlob, currentPacket.filename);
+    showFeedback(deliveryFeedback, `Saved ${currentPacket.filename}.`, "success");
+  } catch (err) {
+    showFeedback(
+      deliveryFeedback,
+      err instanceof Error ? err.message : "Failed to save Markdown file.",
+      "error"
+    );
+  }
+}
+
+async function handleShareHandoff() {
+  if (!currentPacket) return;
+  clearFeedback(deliveryFeedback);
+
+  const mdFile = new File([currentPacket.handoffMarkdown], currentPacket.filename, {
+    type: "text/markdown",
+  });
+
+  if (typeof navigator.share === "function") {
+    try {
+      const shareData: ShareData =
+        typeof navigator.canShare === "function" && navigator.canShare({ files: [mdFile] })
+          ? { title: currentIr?.title || "Context Handoff", files: [mdFile] }
+          : { title: currentIr?.title || "Context Handoff", text: currentPacket.handoffMarkdown };
+
+      await navigator.share(shareData);
+      showFeedback(deliveryFeedback, "Shared handoff packet.", "success");
+      return;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return; // User cancelled native share sheet
+      }
+      // Fall through to clipboard fallback if Web Share rejects in side panel
+    }
+  }
+
+  await navigator.clipboard.writeText(currentPacket.handoffMarkdown);
+  showFeedback(
+    deliveryFeedback,
+    "OS share sheet unavailable here — copied clean Markdown to clipboard instead.",
+    "info"
+  );
+}
+
 async function handleDownloadZip() {
   if (!currentPacket) return;
   clearFeedback(deliveryFeedback);
@@ -886,33 +1062,7 @@ async function handleDownloadZip() {
 
     const zipBlob = await createZipBlob(entries);
     const zipFilename = currentPacket.filename.replace(/\.md$/, ".zip");
-    const url = URL.createObjectURL(zipBlob);
-
-    let downloaded = false;
-    if (typeof chrome !== "undefined" && chrome.downloads?.download) {
-      try {
-        await chrome.downloads.download({
-          url,
-          filename: zipFilename,
-          saveAs: false,
-        });
-        downloaded = true;
-      } catch {
-        // Fall through to anchor download
-      }
-    }
-
-    if (!downloaded) {
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = zipFilename;
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    }
-
-    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    await downloadBlobFile(zipBlob, zipFilename);
     showFeedback(deliveryFeedback, `Saved ${zipFilename} (${entries.length} files).`, "success");
   } catch (err) {
     showFeedback(
@@ -926,6 +1076,11 @@ async function handleDownloadZip() {
 }
 
 // History & Storage Event Listeners
+btnDismissPanel.addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "DISMISS_PANEL" } satisfies RuntimeMessage).catch(() => {});
+  window.close();
+});
+
 btnToggleHistory.addEventListener("click", () => {
   const willOpen = historyPanel.classList.contains("hidden");
   historyPanel.classList.toggle("hidden", !willOpen);
@@ -1053,7 +1208,16 @@ btnToggleMedia.addEventListener("click", () => {
 
 btnInjectTarget.addEventListener("click", () => void handleInjectTarget());
 btnCopyMd.addEventListener("click", () => void handleCopyMarkdown());
+btnSaveMd.addEventListener("click", () => void handleSaveMarkdownFile());
 btnDownloadZip.addEventListener("click", () => void handleDownloadZip());
+btnShareHandoff.addEventListener("click", () => void handleShareHandoff());
+
+btnCombineSelected.addEventListener("click", () => void handleCombineSelected());
+btnClearSelection.addEventListener("click", () => {
+  selectedCombineIds = [];
+  updateCombineBar();
+  void refreshHistoryAndStorageUI();
+});
 
 btnTogglePreview.addEventListener("click", () => {
   previewWrap.classList.toggle("hidden");

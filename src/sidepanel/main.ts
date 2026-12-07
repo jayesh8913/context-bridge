@@ -114,7 +114,6 @@ const btnInjectTarget = document.getElementById("btn-inject-target") as HTMLButt
 const btnCopyMd = document.getElementById("btn-copy-md") as HTMLButtonElement;
 const btnSaveMd = document.getElementById("btn-save-md") as HTMLButtonElement;
 const btnDownloadZip = document.getElementById("btn-download-zip") as HTMLButtonElement;
-const btnShareHandoff = document.getElementById("btn-share-handoff") as HTMLButtonElement;
 const btnTogglePreview = document.getElementById("btn-toggle-preview") as HTMLButtonElement;
 const deliveryFeedback = document.getElementById("delivery-feedback") as HTMLElement;
 const previewWrap = document.getElementById("preview-wrap") as HTMLElement;
@@ -999,40 +998,6 @@ async function handleSaveMarkdownFile() {
   }
 }
 
-async function handleShareHandoff() {
-  if (!currentPacket) return;
-  clearFeedback(deliveryFeedback);
-
-  const mdFile = new File([currentPacket.handoffMarkdown], currentPacket.filename, {
-    type: "text/markdown",
-  });
-
-  if (typeof navigator.share === "function") {
-    try {
-      const shareData: ShareData =
-        typeof navigator.canShare === "function" && navigator.canShare({ files: [mdFile] })
-          ? { title: currentIr?.title || "Context Handoff", files: [mdFile] }
-          : { title: currentIr?.title || "Context Handoff", text: currentPacket.handoffMarkdown };
-
-      await navigator.share(shareData);
-      showFeedback(deliveryFeedback, "Shared handoff packet.", "success");
-      return;
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        return; // User cancelled native share sheet
-      }
-      // Fall through to clipboard fallback if Web Share rejects in side panel
-    }
-  }
-
-  await navigator.clipboard.writeText(currentPacket.handoffMarkdown);
-  showFeedback(
-    deliveryFeedback,
-    "OS share sheet unavailable here — copied clean Markdown to clipboard instead.",
-    "info"
-  );
-}
-
 async function handleDownloadZip() {
   if (!currentPacket) return;
   clearFeedback(deliveryFeedback);
@@ -1210,7 +1175,6 @@ btnInjectTarget.addEventListener("click", () => void handleInjectTarget());
 btnCopyMd.addEventListener("click", () => void handleCopyMarkdown());
 btnSaveMd.addEventListener("click", () => void handleSaveMarkdownFile());
 btnDownloadZip.addEventListener("click", () => void handleDownloadZip());
-btnShareHandoff.addEventListener("click", () => void handleShareHandoff());
 
 btnCombineSelected.addEventListener("click", () => void handleCombineSelected());
 btnClearSelection.addEventListener("click", () => {

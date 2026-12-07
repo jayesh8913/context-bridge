@@ -820,8 +820,8 @@ body {
 /* Delivery */
 .secondary-row {
   display: grid;
-  grid-template-columns: repeat(4, 1fr) auto;
-  gap: 5px;
+  grid-template-columns: repeat(3, 1fr) auto;
+  gap: 6px;
   margin-top: 7px;
 }
 

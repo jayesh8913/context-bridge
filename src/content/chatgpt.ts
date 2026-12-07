@@ -69,33 +69,55 @@ function extractFileIdFromPointer(pointer: string): string | undefined {
   return match?.[1];
 }
 
-async function captureImageAssets(
+async function captureThreadAssets(
   raw: RawChatGptConversation,
   accessToken?: string
 ): Promise<SerializedAssetPayload[]> {
-  const pointers = new Map<
+  const targets = new Map<
     string,
-    { origin: "user-upload" | "ai-generated"; filename?: string; prompt?: string }
+    { fileId: string; origin: "user-upload" | "ai-generated"; filename?: string; mimeType?: string; prompt?: string }
   >();
 
   for (const node of Object.values(raw.mapping ?? {})) {
     const msg = node.message;
-    // Skip internal tool PDF page renders; capture only real user/assistant images
+    // Skip internal tool PDF page renders; capture only real user/assistant uploads
     if (msg?.author?.role === "tool") continue;
-    const parts = msg?.content?.parts;
-    if (!Array.isArray(parts)) continue;
     const attachments = msg?.metadata?.attachments ?? [];
+    const parts = msg?.content?.parts;
 
-    for (const part of parts) {
-      if (part && typeof part === "object" && typeof part.asset_pointer === "string") {
-        const pointer = part.asset_pointer;
-        const isDalle = Boolean(part.metadata?.dalle?.prompt);
-        const matchingAtt = attachments.find((a) => a.id && pointer.includes(a.id));
-        if (!pointers.has(pointer)) {
-          pointers.set(pointer, {
-            origin: isDalle ? "ai-generated" : "user-upload",
-            filename: matchingAtt?.name,
-            prompt: part.metadata?.dalle?.prompt,
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        if (part && typeof part === "object" && typeof part.asset_pointer === "string") {
+          const pointer = part.asset_pointer;
+          const isDalle = Boolean(part.metadata?.dalle?.prompt);
+          if (isDalle) continue;
+          const fileId = extractFileIdFromPointer(pointer);
+          if (!fileId) continue;
+          const matchingAtt = attachments.find((a) => a.id && pointer.includes(a.id));
+          if (!targets.has(fileId)) {
+            targets.set(fileId, {
+              fileId,
+              origin: "user-upload",
+              filename: matchingAtt?.name,
+              mimeType: matchingAtt?.mime_type,
+              prompt: part.metadata?.dalle?.prompt,
+            });
+          }
+        }
+      }
+    }
+
+    // Also capture user-uploaded non-image files (PDFs, CSVs, docs) up to 20 MB
+    if (msg?.author?.role === "user") {
+      for (const att of attachments) {
+        if (!att.id || !att.name) continue;
+        if (typeof att.size === "number" && att.size > 20 * 1024 * 1024) continue;
+        if (!targets.has(att.id)) {
+          targets.set(att.id, {
+            fileId: att.id,
+            origin: "user-upload",
+            filename: att.name,
+            mimeType: att.mime_type,
           });
         }
       }
@@ -104,18 +126,15 @@ async function captureImageAssets(
 
   const assets: SerializedAssetPayload[] = [];
   let idx = 0;
+  let totalBytes = 0;
+  const MAX_TOTAL_BYTES = 40 * 1024 * 1024;
 
-  for (const [pointer, meta] of pointers.entries()) {
-    // Skip heavy AI-generated pixels by default per retention policy (we keep prompt + feedback),
-    // while capturing user-uploaded visual references before blob URLs expire.
-    if (meta.origin === "ai-generated") continue;
-
-    const fileId = extractFileIdFromPointer(pointer);
-    if (!fileId) continue;
+  for (const meta of targets.values()) {
+    if (totalBytes >= MAX_TOTAL_BYTES) break;
 
     try {
       const downloadInfo = await fetchSameOriginJson<{ download_url?: string }>(
-        `/backend-api/files/${encodeURIComponent(fileId)}/download`,
+        `/backend-api/files/${encodeURIComponent(meta.fileId)}/download`,
         accessToken
       );
       const downloadUrl = downloadInfo.data?.download_url;
@@ -124,23 +143,23 @@ async function captureImageAssets(
       const fileRes = await fetch(downloadUrl);
       if (!fileRes.ok) continue;
 
-      const mimeType = fileRes.headers.get("content-type") || "image/png";
-      // Cap individual asset capture at 12 MB to keep memory clean
+      const mimeType = meta.mimeType || fileRes.headers.get("content-type") || "application/octet-stream";
       const buf = await fileRes.arrayBuffer();
-      if (buf.byteLength > 12 * 1024 * 1024) continue;
+      if (buf.byteLength > 20 * 1024 * 1024 || totalBytes + buf.byteLength > MAX_TOTAL_BYTES) continue;
 
+      totalBytes += buf.byteLength;
       idx += 1;
-      const ext = mimeType.split("/")[1]?.split(";")[0] || "png";
+      const ext = mimeType.split("/")[1]?.split(";")[0] || "bin";
       assets.push({
-        blobId: `${fileId}-${idx}`,
-        filename: meta.filename || `uploaded-image-${idx}.${ext}`,
+        blobId: `${meta.fileId}-${idx}`,
+        filename: meta.filename || `attachment-${idx}.${ext}`,
         mimeType,
         origin: meta.origin,
-        assetPointer: pointer,
+        assetPointer: meta.fileId,
         base64: arrayBufferToBase64(buf),
       });
     } catch {
-      // Best-effort asset capture; broken/expired links won't abort text migration.
+      // Best-effort asset capture; expired/unavailable links won't abort text migration.
     }
   }
 
@@ -250,7 +269,7 @@ async function handleExtract(includeCustomInstructions?: boolean): Promise<Extra
         }
       }
 
-      const assets = await captureImageAssets(convResult.data, accessToken);
+      const assets = await captureThreadAssets(convResult.data, accessToken);
       return {
         ok: true,
         method: "api-tree",

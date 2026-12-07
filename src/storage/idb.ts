@@ -11,6 +11,7 @@ export interface BridgeSettings {
   keepLatestArtifactsOnly: boolean;
   compressAssistantFiller: boolean;
   includeCustomInstructions: boolean;
+  includeDocumentExtracts: boolean;
   requireHandshake: boolean;
   preferredTarget: TargetPlatform;
 }
@@ -20,6 +21,7 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   keepLatestArtifactsOnly: true,
   compressAssistantFiller: true,
   includeCustomInstructions: true,
+  includeDocumentExtracts: true,
   requireHandshake: true,
   preferredTarget: "active-tab",
 };

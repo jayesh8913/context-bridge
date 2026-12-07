@@ -145,6 +145,67 @@ function findLeafNodeId(mapping: Record<string, RawMappingNode>, currentNode?: s
   return bestId;
 }
 
+/**
+ * Clean ChatGPT's raw `<PARSED TEXT FOR PAGE: ...>` PDF OCR text into compact,
+ * human-readable text by removing line-number tags, watermark fragments, and repeated footers.
+ */
+export function cleanPdfExtractText(rawText: string): string {
+  let text = rawText
+    .replace(
+      /Use ref_id\s+"[^"]+"\s+to reference this file\.[^\n]*(?:Full file size:[^\n]*)?/gi,
+      ""
+    )
+    .replace(/<IMAGE FOR PAGE:\s*\d+\s*\/\s*\d+>/gi, "")
+    .replace(/<PARSED TEXT FOR PAGE:\s*(\d+)\s*\/\s*(\d+)>/gi, "\n--- Page $1 / $2 ---\n");
+
+  const rawLines = text
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s*\[L\d+\]\s*/i, "")
+        .replace(/[ \t]{3,}/g, "  ")
+        .trim()
+    );
+
+  // Count frequency of short lines to detect repeated watermarks/footers/headers
+  const freq = new Map<string, number>();
+  for (const line of rawLines) {
+    if (line.length > 0 && line.length <= 50 && !line.startsWith("--- Page ")) {
+      freq.set(line, (freq.get(line) ?? 0) + 1);
+    }
+  }
+
+  const watermarkLineRe =
+    /^(?:https?:\/\/t\.me\/\S+|P\.T\.O\.|[-.:/0-9 ]{1,8}|(?:tic|sta|ic-|tat|GP|CE|P|G|6s|3:3|4:4))$/i;
+
+  const cleanedLines: string[] = [];
+  for (const line of rawLines) {
+    if (!line) {
+      if (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] !== "") {
+        cleanedLines.push("");
+      }
+      continue;
+    }
+
+    const count = freq.get(line) ?? 0;
+    // Drop repeated short watermark/footer lines (appearing 3+ times across pages)
+    if (count >= 3 && line.length <= 50 && !/^(?:OR|Q\d+|Note)/i.test(line)) {
+      continue;
+    }
+    // Drop isolated rotated-text OCR fragments (e.g. "tic", "-23", ":0 6", "/20 09")
+    if (watermarkLineRe.test(line) && !/^(?:OR|\d+\)|\[\d+\])$/i.test(line)) {
+      continue;
+    }
+
+    cleanedLines.push(line);
+  }
+
+  return cleanedLines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 function isInternalToolPlumbing(msg: RawMessage, role: TurnRole): boolean {
   // Assistant calls directed to internal tools (python, files, web, browser, etc.)
   if (
@@ -330,6 +391,48 @@ export function hydrateFromMappingJson(
     }
 
     const role = normalizeRole(msg.author?.role);
+
+    // If this tool turn contains ChatGPT's parsed PDF/document OCR text, clean it and
+    // attach it to the most recent uploaded `file` block instead of dropping document context.
+    if (role === "tool") {
+      const partsText = Array.isArray(msg.content?.parts)
+        ? msg.content.parts.filter((p): p is string => typeof p === "string").join("\n")
+        : msg.content?.text ?? "";
+
+      if (partsText.includes("<PARSED TEXT FOR PAGE:")) {
+        const cleanedDoc = cleanPdfExtractText(partsText);
+        if (cleanedDoc) {
+          let attached = false;
+          for (let i = turns.length - 1; i >= 0 && !attached; i--) {
+            const prevTurn = turns[i]!;
+            for (const block of prevTurn.blocks) {
+              if (block.kind === "file" && !block.referencedSummary) {
+                block.referencedSummary = cleanedDoc;
+                attached = true;
+                break;
+              }
+            }
+          }
+          if (!attached) {
+            turns.push({
+              id: node.id,
+              role: "user",
+              createdAt: msg.create_time,
+              blocks: [
+                {
+                  kind: "file",
+                  filename: "Uploaded Document",
+                  mimeType: "application/pdf",
+                  referencedSummary: cleanedDoc,
+                },
+              ],
+            });
+          }
+        }
+        continue;
+      }
+    }
+
     const { blocks, isNoise } = extractMessageBlocks(msg);
     if (blocks.length === 0 && isNoise) continue;
 

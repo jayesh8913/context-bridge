@@ -61,6 +61,7 @@ const compactionNotes = document.getElementById("compaction-notes") as HTMLEleme
 const optLatestCode = document.getElementById("opt-latest-code") as HTMLInputElement;
 const optTrimFiller = document.getElementById("opt-trim-filler") as HTMLInputElement;
 const optCustomInst = document.getElementById("opt-custom-inst") as HTMLInputElement;
+const optDocExtracts = document.getElementById("opt-doc-extracts") as HTMLInputElement;
 const optPii = document.getElementById("opt-pii") as HTMLInputElement;
 const optHandshake = document.getElementById("opt-handshake") as HTMLInputElement;
 
@@ -175,6 +176,7 @@ async function blobToBase64(blob: Blob): Promise<string> {
 function attachAssetsToIr(ir: ConversationIR, assets: CapturedAsset[]): ConversationIR {
   if (assets.length === 0) return ir;
   const byPointer = new Map(assets.filter((a) => a.assetPointer).map((a) => [a.assetPointer!, a]));
+  const byFilename = new Map(assets.map((a) => [a.filename, a]));
 
   return {
     ...ir,
@@ -182,13 +184,24 @@ function attachAssetsToIr(ir: ConversationIR, assets: CapturedAsset[]): Conversa
       ...turn,
       blocks: turn.blocks.map((block) => {
         if (block.kind === "image" && block.assetPointer) {
-          const match = byPointer.get(block.assetPointer);
+          const match =
+            byPointer.get(block.assetPointer) ??
+            Array.from(byPointer.entries()).find(([k]) => block.assetPointer!.includes(k))?.[1];
           if (match) {
             return {
               ...block,
               blobId: match.blobId,
               filename: block.filename || match.filename,
               mimeType: block.mimeType || match.mimeType,
+            };
+          }
+        }
+        if (block.kind === "file") {
+          const match = byFilename.get(block.filename);
+          if (match) {
+            return {
+              ...block,
+              blobId: match.blobId,
             };
           }
         }
@@ -203,6 +216,7 @@ function syncSettingsFromControls() {
     keepLatestArtifactsOnly: optLatestCode.checked,
     compressAssistantFiller: optTrimFiller.checked,
     includeCustomInstructions: optCustomInst.checked,
+    includeDocumentExtracts: optDocExtracts.checked,
     includePii: optPii.checked,
     requireHandshake: optHandshake.checked,
     preferredTarget: targetSelect.value as TargetPlatform,
@@ -214,6 +228,7 @@ function applySettingsToControls(s: BridgeSettings) {
   optLatestCode.checked = s.keepLatestArtifactsOnly;
   optTrimFiller.checked = s.compressAssistantFiller;
   optCustomInst.checked = s.includeCustomInstructions;
+  optDocExtracts.checked = s.includeDocumentExtracts;
   optPii.checked = s.includePii;
   optHandshake.checked = s.requireHandshake;
   targetSelect.value = s.preferredTarget || "active-tab";
@@ -237,6 +252,7 @@ function recomputeAndRender() {
     keepLatestArtifactsOnly: settings.keepLatestArtifactsOnly,
     compressAssistantFiller: settings.compressAssistantFiller,
     includeCustomInstructions: settings.includeCustomInstructions,
+    includeDocumentExtracts: settings.includeDocumentExtracts,
   });
   currentStageA = stageA;
 
@@ -370,12 +386,22 @@ function renderMediaTray(stageA: StageAResult) {
       else excludedAssetIds.add(asset.blobId);
     });
 
-    const img = document.createElement("img");
-    img.className = "asset-thumb";
-    const objUrl = URL.createObjectURL(asset.blob);
-    thumbUrls.push(objUrl);
-    img.src = objUrl;
-    img.alt = asset.filename;
+    let previewEl: HTMLElement;
+    if (asset.mimeType.startsWith("image/")) {
+      const img = document.createElement("img");
+      img.className = "asset-thumb";
+      const objUrl = URL.createObjectURL(asset.blob);
+      thumbUrls.push(objUrl);
+      img.src = objUrl;
+      img.alt = asset.filename;
+      previewEl = img;
+    } else {
+      const badge = document.createElement("span");
+      badge.className = "asset-file-badge";
+      const ext = asset.filename.split(".").pop()?.toUpperCase().slice(0, 4) || "FILE";
+      badge.textContent = ext;
+      previewEl = badge;
+    }
 
     const info = document.createElement("div");
     info.className = "asset-info";
@@ -389,7 +415,7 @@ function renderMediaTray(stageA: StageAResult) {
     info.appendChild(nameEl);
     info.appendChild(sizeEl);
     card.appendChild(cb);
-    card.appendChild(img);
+    card.appendChild(previewEl);
     card.appendChild(info);
     assetThumbs.appendChild(card);
   }
@@ -675,13 +701,21 @@ async function handleDownloadZip() {
     const zipFilename = currentPacket.filename.replace(/\.md$/, ".zip");
     const url = URL.createObjectURL(zipBlob);
 
+    let downloaded = false;
     if (typeof chrome !== "undefined" && chrome.downloads?.download) {
-      await chrome.downloads.download({
-        url,
-        filename: zipFilename,
-        saveAs: false,
-      });
-    } else {
+      try {
+        await chrome.downloads.download({
+          url,
+          filename: zipFilename,
+          saveAs: false,
+        });
+        downloaded = true;
+      } catch {
+        // Fall through to anchor download
+      }
+    }
+
+    if (!downloaded) {
       const a = document.createElement("a");
       a.href = url;
       a.download = zipFilename;
@@ -745,7 +779,7 @@ exportSelect.addEventListener("change", () => {
   void setLoadedConversation(ir, []);
 });
 
-for (const el of [optLatestCode, optTrimFiller, optCustomInst, optPii, optHandshake]) {
+for (const el of [optLatestCode, optTrimFiller, optCustomInst, optDocExtracts, optPii, optHandshake]) {
   el.addEventListener("change", () => {
     syncSettingsFromControls();
     recomputeAndRender();

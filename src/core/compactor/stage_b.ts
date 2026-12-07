@@ -36,7 +36,7 @@ export function buildZeroKeyHandoffPacket(
   stageA: StageAResult,
   options: StageBOptions
 ): CompiledHandoffPacket {
-  const { cleanedIr, latestArtifacts, mediaManifest, stats } = stageA;
+  const { cleanedIr, latestArtifacts, documentExtracts, mediaManifest, stats } = stageA;
   const lines: string[] = [];
 
   lines.push(`# Context Handoff: ${cleanedIr.title}`);
@@ -82,7 +82,17 @@ export function buildZeroKeyHandoffPacket(
     }
   }
 
-  // 4. Cleaned Conversation Thread
+  // 4. Attached Document Extracts (Cleaned PDF / Doc text)
+  if (documentExtracts.length > 0) {
+    lines.push("## Attached Document Extracts");
+    for (const doc of documentExtracts) {
+      lines.push(`### ${doc.filename}${doc.mimeType ? ` (${doc.mimeType})` : ""}`);
+      lines.push(doc.extractedText);
+      pushBlank(lines);
+    }
+  }
+
+  // 5. Cleaned Conversation Thread
   lines.push("## Active Conversation");
   pushBlank(lines);
 

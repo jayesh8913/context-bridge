@@ -70,6 +70,7 @@ export type ContentBlock =
       filename: string;
       mimeType?: string;
       sizeBytes?: number;
+      blobId?: string;
       schemaPreview?: string;
       referencedSummary?: string;
     }

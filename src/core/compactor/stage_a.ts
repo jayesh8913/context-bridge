@@ -5,6 +5,13 @@ export interface StageAOptions {
   keepLatestArtifactsOnly: boolean;
   compressAssistantFiller: boolean;
   includeCustomInstructions: boolean;
+  includeDocumentExtracts: boolean;
+}
+
+export interface DocumentExtract {
+  filename: string;
+  mimeType?: string;
+  extractedText: string;
 }
 
 export interface ArtifactSummary {
@@ -29,6 +36,7 @@ export interface MediaManifestItem {
 export interface StageAResult {
   cleanedIr: ConversationIR;
   latestArtifacts: ArtifactSummary[];
+  documentExtracts: DocumentExtract[];
   mediaManifest: MediaManifestItem[];
   stats: {
     rawTokens: number;
@@ -155,6 +163,8 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
   // 3. Transform turns with asymmetric weighting + temporal supersession + deduplicated media manifest
   let supersededArtifacts = 0;
   const latestArtifacts: ArtifactSummary[] = [];
+  const documentExtracts: DocumentExtract[] = [];
+  const seenDocNames = new Set<string>();
   const manifestMap = new Map<string, MediaManifestItem>();
 
   const addManifestItem = (key: string, item: Omit<MediaManifestItem, "count">) => {
@@ -259,11 +269,26 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
         }
 
         if (block.kind === "file") {
+          const hasExtract = Boolean(block.referencedSummary?.trim());
+          if (options.includeDocumentExtracts && hasExtract && !seenDocNames.has(block.filename)) {
+            seenDocNames.add(block.filename);
+            documentExtracts.push({
+              filename: block.filename,
+              mimeType: block.mimeType,
+              extractedText: block.referencedSummary!.trim(),
+            });
+          }
+
+          const detailParts: string[] = [block.mimeType || "Uploaded document"];
+          if (block.blobId) detailParts.push("captured locally for upload");
+          if (options.includeDocumentExtracts && hasExtract) detailParts.push("cleaned text included below");
+
           addManifestItem(`file:${block.filename}`, {
             kind: "file",
             label: block.filename,
-            detail: block.mimeType || "Uploaded document",
-            requiresManualReupload: true,
+            detail: detailParts.join(" · "),
+            blobId: block.blobId,
+            requiresManualReupload: !block.blobId && !(options.includeDocumentExtracts && hasExtract),
           });
           nextBlocks.push(block);
           return;
@@ -303,6 +328,7 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
   return {
     cleanedIr,
     latestArtifacts,
+    documentExtracts,
     mediaManifest: Array.from(manifestMap.values()),
     stats: {
       rawTokens,

@@ -33,33 +33,12 @@ async function transformDeflateRaw(
   mode: "compress" | "decompress"
 ): Promise<Uint8Array> {
   const StreamCtor = mode === "compress" ? CompressionStream : DecompressionStream;
-  const stream = new StreamCtor("deflate-raw");
-  const writer = stream.writable.getWriter();
   const copy = new Uint8Array(input.byteLength);
   copy.set(input);
-  await writer.write(copy);
-  await writer.close();
-
-  const reader = stream.readable.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalLength = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      totalLength += value.byteLength;
-    }
-  }
-
-  const out = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
+  // Pipe via Response so readable & writable streams drain concurrently (prevents >64KB backpressure deadlock).
+  const transformed = new Blob([copy]).stream().pipeThrough(new StreamCtor("deflate-raw"));
+  const buf = await new Response(transformed).arrayBuffer();
+  return new Uint8Array(buf);
 }
 
 export async function createZipBlob(entries: ZipEntryInput[]): Promise<Blob> {

@@ -89,7 +89,7 @@ const SAMPLE_CONV: RawChatGptConversation = {
     n4: {
       id: "n4",
       parent: "n3",
-      children: ["n4_tool_dump", "n5"],
+      children: ["n4_tool_dump"],
       message: {
         id: "n4",
         author: { role: "user" },
@@ -112,7 +112,7 @@ const SAMPLE_CONV: RawChatGptConversation = {
     n4_tool_dump: {
       id: "n4_tool_dump",
       parent: "n4",
-      children: [],
+      children: ["n5"],
       message: {
         id: "n4_tool_dump",
         author: { role: "tool" },
@@ -120,7 +120,7 @@ const SAMPLE_CONV: RawChatGptConversation = {
         content: {
           content_type: "text",
           parts: [
-            "<PARSED TEXT FOR PAGE: 1 / 23> HUGE_OCR_DUMP",
+            'Use ref_id "turn0file0" to reference this file. Full file size: 23 pages, 2916 file lines.\n[L1] <PARSED TEXT FOR PAGE: 1 / 23>\n[L2] Q5) a) Explain Amortized Analysis.\ntic\n-23\nhttps://t.me/SPPU_TE_BE_COMP\n[L3] <PARSED TEXT FOR PAGE: 2 / 23>\ntic\n-23\nhttps://t.me/SPPU_TE_BE_COMP\n[L4] <PARSED TEXT FOR PAGE: 3 / 23>\ntic\n-23\nhttps://t.me/SPPU_TE_BE_COMP\n[L5] Q6) a) Explain Potential Method.',
             { content_type: "image_asset_pointer", asset_pointer: "file-service://pdf-page-1" },
           ],
         },
@@ -128,7 +128,7 @@ const SAMPLE_CONV: RawChatGptConversation = {
     },
     n5: {
       id: "n5",
-      parent: "n4",
+      parent: "n4_tool_dump",
       children: [],
       message: {
         id: "n5",
@@ -146,17 +146,19 @@ const SAMPLE_CONV: RawChatGptConversation = {
 };
 
 describe("ChatGPT tree hydration & noise stripping", () => {
-  test("isolates active branch and strips tool plumbing, OCR dumps, and UI tags", () => {
+  test("isolates active branch, cleans PDF OCR text, and strips tool plumbing & UI tags", () => {
     const ir = hydrateFromMappingJson(SAMPLE_CONV);
     expect(ir.id).toBe("conv-123");
     const fullText = JSON.stringify(ir);
     expect(fullText).not.toContain("ABANDONED_FORK_SHOULD_NOT_APPEAR");
     expect(fullText).not.toContain("hidden chain of thought");
-    expect(fullText).not.toContain("HUGE_OCR_DUMP");
+    expect(fullText).not.toContain("[L2]");
+    expect(fullText).not.toContain("https://t.me/SPPU_TE_BE_COMP");
     expect(fullText).not.toContain("files.find");
     expect(fullText).not.toContain("<badge");
     expect(fullText).not.toContain("<FileCite");
     expect(fullText).toContain("Priority");
+    expect(fullText).toContain("Q5) a) Explain Amortized Analysis.");
     expect(ir.turns.length).toBe(4);
   });
 
@@ -200,11 +202,13 @@ describe("Stage A + Stage B Compaction", () => {
       keepLatestArtifactsOnly: true,
       compressAssistantFiller: true,
       includeCustomInstructions: true,
+      includeDocumentExtracts: true,
     });
 
     expect(stageA.stats.supersededArtifacts).toBe(1);
     expect(stageA.latestArtifacts.length).toBe(1);
     expect(stageA.latestArtifacts[0]?.content).toContain("token.startsWith");
+    expect(stageA.documentExtracts.length).toBe(1);
     expect(stageA.mediaManifest.some((m) => m.label === "security_spec.pdf")).toBe(true);
 
     // Two generic unavailable uploaded images should be grouped into one entry with count: 2
@@ -213,6 +217,8 @@ describe("Stage A + Stage B Compaction", () => {
 
     const packet = buildZeroKeyHandoffPacket(stageA, { requireHandshake: true });
     expect(packet.handoffMarkdown).toContain("# Context Handoff: Auth Service Migration");
+    expect(packet.handoffMarkdown).toContain("## Attached Document Extracts");
+    expect(packet.handoffMarkdown).toContain("Q5) a) Explain Amortized Analysis.");
     expect(packet.handoffMarkdown).toContain("Uploaded Image (x2)");
     expect(packet.handoffMarkdown).toContain("security_spec.pdf");
     expect(packet.handoffMarkdown).not.toContain("Let me know if you need anything else!");
@@ -235,15 +241,18 @@ describe("Universal pasted transcript parser", () => {
 });
 
 describe("ZIP archive roundtrip", () => {
-  test("creates a valid ZIP and reads back conversations.json", async () => {
+  test("creates a valid ZIP (including >200KB payload without stream deadlock) and reads it back", async () => {
+    const bigText = "Line of PDF/markdown content for stress testing deflate stream.\n".repeat(4000);
     const payload = JSON.stringify([SAMPLE_CONV]);
     const zipBlob = await createZipBlob([
       { name: "conversations.json", data: new TextEncoder().encode(payload) },
-      { name: "notes.txt", data: new TextEncoder().encode("hello") },
+      { name: "large_handoff.md", data: new TextEncoder().encode(bigText) },
     ]);
     const zipBytes = new Uint8Array(await zipBlob.arrayBuffer());
     const extracted = await readZipFileEntry(zipBytes, "conversations.json");
+    const extractedBig = await readZipFileEntry(zipBytes, "large_handoff.md");
     expect(extracted).not.toBeNull();
     expect(new TextDecoder().decode(extracted!)).toBe(payload);
+    expect(new TextDecoder().decode(extractedBig!)).toBe(bigText);
   });
 });

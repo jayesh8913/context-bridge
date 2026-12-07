@@ -298,6 +298,10 @@ export function redactConversationIR(
         return { ...block, content: redactString(block.content) };
       case "audio":
         return block.transcript ? { ...block, transcript: redactString(block.transcript) } : block;
+      case "file":
+        return block.referencedSummary
+          ? { ...block, referencedSummary: redactString(block.referencedSummary) }
+          : block;
       case "tool_summary":
         return { ...block, summary: redactString(block.summary) };
       default:

@@ -36,6 +36,8 @@ export interface MediaManifestItem {
 export interface StageAResult {
   cleanedIr: ConversationIR;
   latestArtifacts: ArtifactSummary[];
+  /** Turn/block coordinates ("turnIdx:blockIdx") promoted into latestArtifacts so Stage B won't repeat them inline. */
+  pinnedBlockRefs: Set<string>;
   documentExtracts: DocumentExtract[];
   mediaManifest: MediaManifestItem[];
   stats: {
@@ -163,6 +165,7 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
   // 3. Transform turns with asymmetric weighting + temporal supersession + deduplicated media manifest
   let supersededArtifacts = 0;
   const latestArtifacts: ArtifactSummary[] = [];
+  const pinnedBlockRefs = new Set<string>();
   const documentExtracts: DocumentExtract[] = [];
   const seenDocNames = new Set<string>();
   const manifestMap = new Map<string, MediaManifestItem>();
@@ -212,6 +215,7 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
           }
 
           if (block.kind === "canvas") {
+            pinnedBlockRefs.add(`${turn.id}:${nextBlocks.length}`);
             latestArtifacts.push({
               key,
               kind: "canvas",
@@ -222,6 +226,7 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
               versionCount: occ.count,
             });
           } else if (occ.count > 1 || block.artifactKey || block.code.split("\n").length >= 4) {
+            pinnedBlockRefs.add(`${turn.id}:${nextBlocks.length}`);
             latestArtifacts.push({
               key,
               kind: "code",
@@ -328,6 +333,7 @@ export function runStageACompaction(ir: ConversationIR, options: StageAOptions):
   return {
     cleanedIr,
     latestArtifacts,
+    pinnedBlockRefs,
     documentExtracts,
     mediaManifest: Array.from(manifestMap.values()),
     stats: {

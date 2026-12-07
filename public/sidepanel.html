@@ -10,21 +10,66 @@
     <div class="shell">
       <header class="topbar">
         <div class="brand">
-          <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <svg class="brand-mark" width="21" height="21" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <rect x="2" y="3.5" width="8" height="17" rx="1.5" stroke="currentColor" stroke-width="1.75" />
             <rect x="14" y="3.5" width="8" height="17" rx="1.5" stroke="currentColor" stroke-width="1.75" />
             <path d="M8.5 12H15.5M13.5 9.5L16 12L13.5 14.5" stroke="#B54A28" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
           <div>
             <h1>Context Bridge</h1>
-            <p class="subtitle">Universal chat state compiler</p>
+            <p class="subtitle">Universal state compiler</p>
           </div>
         </div>
-        <span id="tab-badge" class="status-pill" data-tone="neutral">Checking tab</span>
+        <div class="topbar-right">
+          <button id="btn-toggle-history" class="history-pill" type="button" aria-expanded="false">
+            History (<span id="history-count">0</span>)
+          </button>
+          <span id="tab-badge" class="status-pill" data-tone="neutral">Checking</span>
+        </div>
       </header>
 
       <main class="stack">
-        <!-- 01 / SOURCE -->
+        <!-- HISTORY & STORAGE MANAGER (Drawer) -->
+        <section id="history-panel" class="card history-card hidden">
+          <div class="card-head">
+            <span class="step-tag">HISTORY &amp; INDEXEDDB</span>
+            <span id="storage-usage-label" class="mono-meta">0 MB / 250 MB</span>
+          </div>
+
+          <div class="meter-track storage-track" aria-hidden="true">
+            <div id="storage-meter-fill" class="meter-fill"></div>
+          </div>
+
+          <div class="policy-grid">
+            <div>
+              <label for="storage-cap-select" class="field-label">Storage cap</label>
+              <select id="storage-cap-select" class="select-input select-compact">
+                <option value="100">100 MB</option>
+                <option value="250" selected>250 MB (recommended)</option>
+                <option value="500">500 MB</option>
+              </select>
+            </div>
+            <div>
+              <label for="eviction-policy-select" class="field-label">When cap is reached</label>
+              <select id="eviction-policy-select" class="select-input select-compact">
+                <option value="oldest-threads">Delete oldest unpinned</option>
+                <option value="blobs-first">Strip files first, keep text</option>
+                <option value="manual-stop">Keep text, stop caching files</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="history-list" class="history-list"></div>
+
+          <div class="bulk-actions">
+            <button id="btn-clear-unpinned" class="btn-mini" type="button">Clear unpinned</button>
+            <button id="btn-strip-all-blobs" class="btn-mini" type="button">Drop cached files</button>
+            <button id="btn-clear-all-storage" class="btn-mini btn-mini-danger" type="button">Clear all</button>
+          </div>
+          <div id="history-feedback" class="feedback hidden" role="status"></div>
+        </section>
+
+        <!-- 01 / CAPTURE -->
         <section class="card">
           <div class="card-head">
             <span class="step-tag">01 / CAPTURE</span>
@@ -43,17 +88,15 @@
             </button>
           </div>
 
-          <!-- Tab Mode -->
           <div id="pane-tab" class="mode-pane">
             <button id="btn-pull-source" class="btn btn-primary btn-full" type="button">
               Pull from active tab
             </button>
             <p class="pane-hint">
-              Works on ChatGPT, Claude, Gemini, Perplexity, DeepSeek, Grok, or any open web chat.
+              ChatGPT, Claude, Gemini, Perplexity, DeepSeek, Grok, or any open web chat.
             </p>
           </div>
 
-          <!-- File Mode -->
           <div id="pane-file" class="mode-pane hidden">
             <label class="dropzone" id="dropzone" for="file-import" tabindex="0">
               <strong>Drop</strong> <code>conversations.json</code> or export <code>.zip</code>
@@ -67,14 +110,13 @@
             </div>
           </div>
 
-          <!-- Paste Mode -->
           <div id="pane-paste" class="mode-pane hidden">
             <input id="paste-title" class="text-input" type="text" placeholder="Optional thread title..." />
             <textarea
               id="paste-input"
               class="textarea-input"
-              rows="5"
-              placeholder="Paste any conversation transcript (e.g. User: ... / Assistant: ... or raw notes)..."
+              rows="4"
+              placeholder="Paste any conversation transcript (User: ... / Assistant: ... or raw notes)..."
             ></textarea>
             <button id="btn-parse-paste" class="btn btn-secondary btn-full" type="button">
               Compile pasted text
@@ -133,7 +175,7 @@
             </label>
             <label class="chip-toggle">
               <input type="checkbox" id="opt-doc-extracts" checked />
-              <span>Include PDF/doc text</span>
+              <span>Include PDF text</span>
             </label>
             <label class="chip-toggle">
               <input type="checkbox" id="opt-handshake" checked />
@@ -145,7 +187,6 @@
             </label>
           </div>
 
-          <!-- Redaction Review Drawer -->
           <div class="subpanel">
             <button id="btn-toggle-redactions" class="subpanel-toggle" type="button">
               <span id="redaction-summary-label">Redaction scan: 0 items</span>
@@ -157,7 +198,6 @@
             </div>
           </div>
 
-          <!-- Media & Attachment Tray -->
           <div id="media-subpanel" class="subpanel hidden">
             <button id="btn-toggle-media" class="subpanel-toggle" type="button">
               <span id="media-summary-label">Media &amp; files</span>
@@ -178,15 +218,14 @@
           </div>
 
           <div class="target-row">
-            <label for="target-select" class="field-label">Destination LLM</label>
-            <select id="target-select" class="select-input">
-              <option value="active-tab">Active browser tab (any chat)</option>
-              <option value="gemini">Gemini (gemini.google.com)</option>
-              <option value="claude">Claude (claude.ai)</option>
-              <option value="chatgpt">ChatGPT (chatgpt.com)</option>
-              <option value="perplexity">Perplexity (perplexity.ai)</option>
-              <option value="deepseek">DeepSeek (chat.deepseek.com)</option>
-              <option value="grok">Grok (grok.com)</option>
+            <select id="target-select" class="select-input" aria-label="Destination LLM">
+              <option value="active-tab">Target: Active browser tab (any chat)</option>
+              <option value="gemini">Target: Gemini (gemini.google.com)</option>
+              <option value="claude">Target: Claude (claude.ai)</option>
+              <option value="chatgpt">Target: ChatGPT (chatgpt.com)</option>
+              <option value="perplexity">Target: Perplexity (perplexity.ai)</option>
+              <option value="deepseek">Target: DeepSeek (chat.deepseek.com)</option>
+              <option value="grok">Target: Grok (grok.com)</option>
             </select>
           </div>
 

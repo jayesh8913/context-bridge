@@ -20,16 +20,41 @@ import type {
   SerializedAssetPayload,
 } from "../shared/messages";
 import {
+  clearAllStorage,
+  clearUnpinnedConversations,
   DEFAULT_SETTINGS,
+  deleteConversationById,
+  formatBytes,
+  getStorageUsageSummary,
+  listHistorySummaries,
+  loadConversationById,
   loadLatestConversationState,
   loadSettings,
   saveConversationState,
   saveSettings,
+  stripAllCachedAssets,
+  stripAssetsForConversation,
+  togglePinConversation,
   type BridgeSettings,
+  type EvictionPolicy,
+  type StorageCapMb,
 } from "../storage/idb";
 
 // DOM references
 const tabBadge = document.getElementById("tab-badge") as HTMLElement;
+const btnToggleHistory = document.getElementById("btn-toggle-history") as HTMLButtonElement;
+const historyCountEl = document.getElementById("history-count") as HTMLElement;
+const historyPanel = document.getElementById("history-panel") as HTMLElement;
+const storageUsageLabel = document.getElementById("storage-usage-label") as HTMLElement;
+const storageMeterFill = document.getElementById("storage-meter-fill") as HTMLElement;
+const storageCapSelect = document.getElementById("storage-cap-select") as HTMLSelectElement;
+const evictionPolicySelect = document.getElementById("eviction-policy-select") as HTMLSelectElement;
+const historyListEl = document.getElementById("history-list") as HTMLElement;
+const btnClearUnpinned = document.getElementById("btn-clear-unpinned") as HTMLButtonElement;
+const btnStripAllBlobs = document.getElementById("btn-strip-all-blobs") as HTMLButtonElement;
+const btnClearAllStorage = document.getElementById("btn-clear-all-storage") as HTMLButtonElement;
+const historyFeedback = document.getElementById("history-feedback") as HTMLElement;
+
 const modeTabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".mode-tab"));
 const paneTab = document.getElementById("pane-tab") as HTMLElement;
 const paneFile = document.getElementById("pane-file") as HTMLElement;
@@ -100,6 +125,7 @@ let currentStageA: StageAResult | null = null;
 let currentPacket: CompiledHandoffPacket | null = null;
 let currentFindings: RedactionFinding[] = [];
 let thumbUrls: string[] = [];
+let clearAllArmedUntil = 0;
 
 const PLATFORM_LABELS: Record<string, string> = {
   chatgpt: "ChatGPT",
@@ -122,6 +148,16 @@ function clearFeedback(el: HTMLElement) {
   el.textContent = "";
 }
 
+function formatRelativeTime(ts: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
 function switchCaptureMode(mode: "tab" | "file" | "paste") {
   for (const btn of modeTabs) {
     const active = btn.dataset.mode === mode;
@@ -140,7 +176,7 @@ function updateTabStatusBadge(status: ActiveTabStatus) {
     tabBadge.setAttribute("data-tone", "active");
     btnPullSource.textContent = `Pull from ${label}`;
   } else {
-    tabBadge.textContent = "Offline / Any tab";
+    tabBadge.textContent = "Offline / Any";
     tabBadge.setAttribute("data-tone", "neutral");
     btnPullSource.textContent = "Pull from active tab";
   }
@@ -220,6 +256,8 @@ function syncSettingsFromControls() {
     includePii: optPii.checked,
     requireHandshake: optHandshake.checked,
     preferredTarget: targetSelect.value as TargetPlatform,
+    storageCapMb: (Number(storageCapSelect.value) as StorageCapMb) || 250,
+    evictionPolicy: (evictionPolicySelect.value as EvictionPolicy) || "oldest-threads",
   };
   void saveSettings(settings);
 }
@@ -232,7 +270,142 @@ function applySettingsToControls(s: BridgeSettings) {
   optPii.checked = s.includePii;
   optHandshake.checked = s.requireHandshake;
   targetSelect.value = s.preferredTarget || "active-tab";
+  storageCapSelect.value = String(s.storageCapMb || 250);
+  evictionPolicySelect.value = s.evictionPolicy || "oldest-threads";
   updateTargetButtonLabel();
+}
+
+async function refreshHistoryAndStorageUI() {
+  try {
+    const [summaries, usage] = await Promise.all([
+      listHistorySummaries(),
+      getStorageUsageSummary(settings),
+    ]);
+
+    historyCountEl.textContent = String(summaries.length);
+    storageUsageLabel.textContent = `${formatBytes(usage.totalBytes)} / ${settings.storageCapMb} MB`;
+
+    const pct = Math.min(100, Math.round((usage.totalBytes / Math.max(1, usage.capBytes)) * 100));
+    storageMeterFill.style.width = `${pct}%`;
+    storageMeterFill.classList.toggle("is-warn", pct >= 75 && pct < 90);
+    storageMeterFill.classList.toggle("is-danger", pct >= 90);
+
+    while (historyListEl.firstChild) {
+      historyListEl.removeChild(historyListEl.firstChild);
+    }
+
+    if (summaries.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent = "No saved threads in IndexedDB yet.";
+      historyListEl.appendChild(empty);
+      return;
+    }
+
+    for (const item of summaries) {
+      const row = document.createElement("div");
+      row.className = "history-item";
+      if (currentIr?.id === item.id) {
+        row.classList.add("is-current");
+      }
+
+      const top = document.createElement("div");
+      top.className = "history-item-top";
+
+      const titleBtn = document.createElement("span");
+      titleBtn.className = "history-item-title";
+      titleBtn.textContent = item.title;
+      titleBtn.title = "Load this thread";
+      titleBtn.addEventListener("click", () => void handleLoadHistoryThread(item.id));
+
+      const sizeTag = document.createElement("span");
+      sizeTag.className = "mono-meta";
+      sizeTag.textContent = formatBytes(item.totalBytes);
+
+      top.appendChild(titleBtn);
+      top.appendChild(sizeTag);
+
+      const meta = document.createElement("div");
+      meta.className = "history-item-meta";
+      const filePart = item.assetCount > 0 ? ` · ${item.assetCount} file(s)` : "";
+      meta.textContent = `${item.sourcePlatform} · ${item.turnCount} turns${filePart} · ${formatRelativeTime(item.lastOpenedAt)}`;
+
+      const actions = document.createElement("div");
+      actions.className = "history-item-actions";
+
+      const loadBtn = document.createElement("button");
+      loadBtn.type = "button";
+      loadBtn.className = "btn-mini";
+      loadBtn.textContent = currentIr?.id === item.id ? "Loaded" : "Load";
+      loadBtn.addEventListener("click", () => void handleLoadHistoryThread(item.id));
+
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = `btn-mini${item.pinned ? " is-pinned" : ""}`;
+      pinBtn.textContent = item.pinned ? "Pinned ★" : "Pin";
+      pinBtn.addEventListener("click", async () => {
+        await togglePinConversation(item.id, !item.pinned);
+        await refreshHistoryAndStorageUI();
+      });
+
+      actions.appendChild(loadBtn);
+      actions.appendChild(pinBtn);
+
+      if (item.assetCount > 0) {
+        const dropFilesBtn = document.createElement("button");
+        dropFilesBtn.type = "button";
+        dropFilesBtn.className = "btn-mini";
+        dropFilesBtn.textContent = "Drop files";
+        dropFilesBtn.title = "Keep text transcript, delete heavy PDFs/images from IndexedDB";
+        dropFilesBtn.addEventListener("click", async () => {
+          await stripAssetsForConversation(item.id);
+          if (currentIr?.id === item.id) {
+            currentAssets = [];
+            recomputeAndRender();
+          }
+          await refreshHistoryAndStorageUI();
+          showFeedback(historyFeedback, `Dropped cached files for "${item.title}" (text kept).`, "info");
+        });
+        actions.appendChild(dropFilesBtn);
+      }
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-mini btn-mini-danger";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        await deleteConversationById(item.id);
+        if (currentIr?.id === item.id) {
+          currentIr = null;
+          currentAssets = [];
+          threadSummary.classList.add("hidden");
+          recomputeAndRender();
+        }
+        await refreshHistoryAndStorageUI();
+      });
+      actions.appendChild(delBtn);
+
+      row.appendChild(top);
+      row.appendChild(meta);
+      row.appendChild(actions);
+      historyListEl.appendChild(row);
+    }
+  } catch {
+    // Ignore storage summary failure if IndexedDB is unavailable
+  }
+}
+
+async function handleLoadHistoryThread(id: string) {
+  clearFeedback(historyFeedback);
+  const loaded = await loadConversationById(id);
+  if (!loaded.ir) return;
+  excludedAssetIds.clear();
+  ignoredFindingIds.clear();
+  currentAssets = loaded.assets;
+  currentIr = attachAssetsToIr(loaded.ir, loaded.assets);
+  recomputeAndRender();
+  await refreshHistoryAndStorageUI();
+  showFeedback(sourceFeedback, `Loaded "${currentIr.title}" from local history.`, "info");
 }
 
 function recomputeAndRender() {
@@ -410,7 +583,7 @@ function renderMediaTray(stageA: StageAResult) {
     nameEl.textContent = asset.filename;
     const sizeEl = document.createElement("span");
     sizeEl.className = "mono-meta";
-    sizeEl.textContent = `${Math.max(1, Math.round(asset.sizeBytes / 1024))} KB`;
+    sizeEl.textContent = formatBytes(asset.sizeBytes);
 
     info.appendChild(nameEl);
     info.appendChild(sizeEl);
@@ -433,8 +606,25 @@ async function setLoadedConversation(ir: ConversationIR, assets: CapturedAsset[]
   ignoredFindingIds.clear();
   currentAssets = assets;
   currentIr = attachAssetsToIr(ir, assets);
-  await saveConversationState(currentIr, currentAssets).catch(() => {});
+
+  try {
+    const saveOutcome = await saveConversationState(currentIr, currentAssets, settings);
+    if (saveOutcome.warning) {
+      currentAssets = [];
+      showFeedback(historyFeedback, saveOutcome.warning, "warn");
+    } else if (saveOutcome.evictedThreads > 0 || saveOutcome.strippedAssets > 0) {
+      showFeedback(
+        historyFeedback,
+        `Auto-cleaned storage (${saveOutcome.evictedThreads} old thread(s), ${saveOutcome.strippedAssets} file cache(s)).`,
+        "info"
+      );
+    }
+  } catch {
+    // Non-fatal
+  }
+
   recomputeAndRender();
+  await refreshHistoryAndStorageUI();
 }
 
 function hydrateAssetsFromPayload(
@@ -477,7 +667,6 @@ async function handlePullActiveSource() {
 
     exportPicker.classList.add("hidden");
 
-    // ChatGPT API tree shape
     if ("rawConversation" in res && res.rawConversation) {
       const ir = hydrateFromMappingJson(res.rawConversation as RawChatGptConversation, {
         extractionMethod: "api-tree",
@@ -489,13 +678,12 @@ async function handlePullActiveSource() {
       await setLoadedConversation(ir, assets);
       showFeedback(
         sourceFeedback,
-        `Captured "${ir.title}" via ChatGPT tree (${assets.length} image(s)).`,
+        `Captured "${ir.title}" via ChatGPT tree (${assets.length} file(s)).`,
         "success"
       );
       return;
     }
 
-    // ChatGPT DOM fallback shape
     if ("fallbackTurns" in res && res.fallbackTurns) {
       const ir = hydrateUniversalTurns({
         conversationId: res.conversationId || `chatgpt-dom-${Date.now()}`,
@@ -509,7 +697,6 @@ async function handlePullActiveSource() {
       return;
     }
 
-    // Universal / Claude / Gemini / Perplexity / DeepSeek / Grok shape
     if ("turns" in res && res.turns) {
       const ir = hydrateUniversalTurns({
         conversationId: res.conversationId || `${res.platform}-${Date.now()}`,
@@ -738,7 +925,72 @@ async function handleDownloadZip() {
   }
 }
 
-// Event listeners
+// History & Storage Event Listeners
+btnToggleHistory.addEventListener("click", () => {
+  const willOpen = historyPanel.classList.contains("hidden");
+  historyPanel.classList.toggle("hidden", !willOpen);
+  btnToggleHistory.setAttribute("aria-expanded", String(willOpen));
+  if (willOpen) {
+    void refreshHistoryAndStorageUI();
+  }
+});
+
+storageCapSelect.addEventListener("change", () => {
+  syncSettingsFromControls();
+  void refreshHistoryAndStorageUI();
+});
+
+evictionPolicySelect.addEventListener("change", () => {
+  syncSettingsFromControls();
+});
+
+btnClearUnpinned.addEventListener("click", async () => {
+  const removed = await clearUnpinnedConversations();
+  if (currentIr) {
+    const remaining = await listHistorySummaries();
+    if (!remaining.some((r) => r.id === currentIr?.id)) {
+      currentIr = null;
+      currentAssets = [];
+      threadSummary.classList.add("hidden");
+      recomputeAndRender();
+    }
+  }
+  await refreshHistoryAndStorageUI();
+  showFeedback(historyFeedback, `Cleared ${removed} unpinned thread(s).`, "info");
+});
+
+btnStripAllBlobs.addEventListener("click", async () => {
+  await stripAllCachedAssets();
+  currentAssets = [];
+  recomputeAndRender();
+  await refreshHistoryAndStorageUI();
+  showFeedback(historyFeedback, "Dropped all cached attachments (text threads kept).", "info");
+});
+
+btnClearAllStorage.addEventListener("click", async () => {
+  const now = Date.now();
+  if (now > clearAllArmedUntil) {
+    clearAllArmedUntil = now + 4000;
+    btnClearAllStorage.textContent = "Confirm clear?";
+    setTimeout(() => {
+      if (Date.now() > clearAllArmedUntil) {
+        btnClearAllStorage.textContent = "Clear all";
+      }
+    }, 4100);
+    return;
+  }
+  clearAllArmedUntil = 0;
+  btnClearAllStorage.textContent = "Clear all";
+  await clearAllStorage();
+  currentIr = null;
+  currentAssets = [];
+  threadSummary.classList.add("hidden");
+  recomputeAndRender();
+  await refreshHistoryAndStorageUI();
+  showFeedback(historyFeedback, "Cleared all saved history and attachments.", "info");
+});
+
+// Capture, Compaction & Delivery Event Listeners
 for (const btn of modeTabs) {
   btn.addEventListener("click", () => {
     const mode = (btn.dataset.mode as "tab" | "file" | "paste") || "tab";
@@ -844,13 +1096,15 @@ async function init() {
   try {
     const saved = await loadLatestConversationState();
     if (saved.ir) {
-      currentIr = saved.ir;
+      currentIr = attachAssetsToIr(saved.ir, saved.assets);
       currentAssets = saved.assets;
       recomputeAndRender();
     }
   } catch {
     // Clean initial state
   }
+
+  await refreshHistoryAndStorageUI();
 }
 
 void init();

@@ -36,7 +36,7 @@ export function buildZeroKeyHandoffPacket(
   stageA: StageAResult,
   options: StageBOptions
 ): CompiledHandoffPacket {
-  const { cleanedIr, latestArtifacts, documentExtracts, mediaManifest, stats } = stageA;
+  const { cleanedIr, latestArtifacts, pinnedBlockRefs, documentExtracts, mediaManifest, stats } = stageA;
   const lines: string[] = [];
 
   lines.push(`# Context Handoff: ${cleanedIr.title}`);
@@ -105,20 +105,30 @@ export function buildZeroKeyHandoffPacket(
           : turn.role.toUpperCase();
     lines.push(`### ${idx + 1}. ${roleLabel}`);
 
-    for (const block of turn.blocks) {
+    turn.blocks.forEach((block, bIdx) => {
+      const isPinned = pinnedBlockRefs.has(`${turn.id}:${bIdx}`);
       if (block.kind === "text") {
         lines.push(block.text);
         pushBlank(lines);
       } else if (block.kind === "code") {
-        lines.push(`\`\`\`${block.language}`);
-        lines.push(block.code);
-        lines.push("```");
+        if (isPinned) {
+          const label = block.filename || block.artifactKey || `${block.language} artifact`;
+          lines.push(`_[Pinned above in Latest Artifacts: ${label}]_`);
+        } else {
+          lines.push(`\`\`\`${block.language}`);
+          lines.push(block.code);
+          lines.push("```");
+        }
         pushBlank(lines);
       } else if (block.kind === "canvas") {
-        lines.push(`**[Canvas: ${block.title}]**`);
-        lines.push(`\`\`\`${block.language || "markdown"}`);
-        lines.push(block.content);
-        lines.push("```");
+        if (isPinned) {
+          lines.push(`_[Pinned above in Latest Artifacts: Canvas "${block.title}"]_`);
+        } else {
+          lines.push(`**[Canvas: ${block.title}]**`);
+          lines.push(`\`\`\`${block.language || "markdown"}`);
+          lines.push(block.content);
+          lines.push("```");
+        }
         pushBlank(lines);
       } else if (block.kind === "image") {
         if (block.origin === "ai-generated") {
@@ -147,7 +157,7 @@ export function buildZeroKeyHandoffPacket(
         lines.push(`_[${block.toolName}]:_ ${block.summary}`);
         pushBlank(lines);
       }
-    }
+    });
   });
 
   const handoffMarkdown = lines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";

@@ -221,6 +221,7 @@ describe("Stage A + Stage B Compaction", () => {
     expect(packet.handoffMarkdown).toContain("Q5) a) Explain Amortized Analysis.");
     expect(packet.handoffMarkdown).toContain("Uploaded Image (x2)");
     expect(packet.handoffMarkdown).toContain("security_spec.pdf");
+    expect(packet.handoffMarkdown).toContain("_[Pinned above in Latest Artifacts: file:auth.ts]_");
     expect(packet.handoffMarkdown).not.toContain("Let me know if you need anything else!");
     expect(packet.primingPrompt).toContain("Continue this ongoing thread");
   });
